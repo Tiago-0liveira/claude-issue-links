@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { findRefs, linkify, questionText, refsInMarkdown, repoOfRemote } from './linkify'
+import { findRefs, linkify, questionText, refsInMarkdown, repoOfRemote, blockRanges, tagLinks, tagOf } from './linkify'
 
 const url = (n: number, repo = 'acme/app') => `https://github.com/${repo}/issues/${n}`
 
@@ -60,4 +60,15 @@ test('with no repo, a bare #N stays plain and owner/repo#N still links', async (
   expect(linkify('#5 and acme/app#9', '')).toBe(`#5 and **[acme/app#9](${url(9, 'acme/app')})**`)
   expect(refsInMarkdown('#5 acme/app#9', '').map(r => r.key)).toEqual(['acme/app#9'])
   expect(findRefs('#5', '')).toEqual([])
+})
+
+test('tagLinks makes each sighting unique, blockRanges cut at blank lines outside fences', () => {
+  const { text, tags } = tagLinks(linkify('#1 and #1', 'o/r'))
+  expect(text).toBe('**[#1](https://github.com/o/r/issues/1#il-0)** and **[#1](https://github.com/o/r/issues/1#il-1)**')
+  expect(tags.map(t => t.key)).toEqual(['o/r#1', 'o/r#1'])
+  expect(tagOf('https://github.com/o/r/issues/1#il-1')).toBe(1)
+  expect(tagOf('https://github.com/o/r/issues/1')).toBeUndefined()
+
+  const md = 'a\n\n```\nx\n\ny #il-0)\n```\n\nb #il-1)\nc\n\nd'
+  expect(blockRanges(md.split('\n'))).toEqual([[0, 1], [2, 7], [8, 10], [11, 12]])
 })

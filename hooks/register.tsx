@@ -1,7 +1,8 @@
-import type { EngineInterface, Register, RenderNode, ResolveInput } from 'claude-code'
+import type { BoxProps, EngineInterface, Register, RenderNode, ResolveInput } from 'claude-code'
 import { createEnhancer, dayOf, type Enhancer, type Io } from './enhancer'
 import type { Info } from './github'
-import { findRefs, linkify, questionText, refsInMarkdown, repoOfRemote, type Ref } from './linkify'
+import { drawable, type Drawn, type Piece, type Word } from './inline'
+import { blockRanges, findRefs, linkify, questionText, refsInMarkdown, repoOfRemote, tagLinks, tagOf, type Ref } from './linkify'
 import { card, CARD_BG, COLOR, iconOf, INK, WORD } from './look'
 
 // At most this many references get a link above a question (12 rows there)
@@ -54,7 +55,48 @@ async function prepare($: EngineInterface, enhancer: Enhancer, isEnhanced: boole
     const info = infos.get(ref.key)
     return info ? [{ ref, info }] : []
   })
-  return { text: linked, shown }
+  return { text: linked, shown, infos }
+}
+
+/** The card of one reference: state, kind, title, author and more, labels. */
+function cardBox($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, place: Partial<BoxProps>) {
+  const { Box, Text, Link } = $.ui.resolve(e)
+  const c = card(info)
+  return (
+    <Box
+      {...place}
+      flexDirection="column"
+      borderStyle="round"
+      borderColor={COLOR[info.state]}
+      paddingX={1}
+      backgroundColor={CARD_BG}
+    >
+      <Text>
+        <Text bold color={COLOR[info.state]}>{`${iconOf(info)} ${ref.label} `}</Text>
+        <Text bold color={INK.pillText} backgroundColor={COLOR[info.state]}>{` ${WORD[info.state].toUpperCase()} `}</Text>
+        <Text color={INK.muted}>{info.kind === 'pr' ? '  pull request' : '  issue'}</Text>
+      </Text>
+      <Text>
+        <Link href={ref.url}>
+          <Text bold color={INK.title}>{c.title}</Text>
+        </Link>
+      </Text>
+      <Text>
+        {c.meta.flatMap((m, j) => [
+          ...(j > 0 ? [<Text color={INK.muted}>{'  '}</Text>] : []),
+          <Text color={m.color} bold={m.bold === true}>{m.text}</Text>,
+        ])}
+      </Text>
+      {c.labels.length > 0 && (
+        <Text>
+          {c.labels.flatMap((l, j) => [
+            ...(j > 0 ? [<Text>{' '}</Text>] : []),
+            <Text color={l.fg} backgroundColor={l.bg}>{l.text}</Text>,
+          ])}
+        </Text>
+      )}
+    </Box>
+  )
 }
 
 /** The message as drawn, then a row of coloured badges, each a link revealing a card on hover. */
@@ -65,8 +107,7 @@ function drawBadges($: EngineInterface, e: ResolveInput, drawn: RenderNode, show
       {drawn}
       <Box flexDirection="row" flexWrap="wrap" marginLeft={2}>
         {shown.map(({ ref, info }, i) => {
-          const c = card(info)
-          const rows = 3 + (c.labels.length ? 1 : 0)
+          const rows = 3 + (card(info).labels.length ? 1 : 0)
           return (
             <Box key={`ref${i}`} marginRight={2}>
               <Text>
@@ -74,46 +115,181 @@ function drawBadges($: EngineInterface, e: ResolveInput, drawn: RenderNode, show
                   <Text color={COLOR[info.state]}>{`${iconOf(info)} ${ref.label} ${WORD[info.state]}`}</Text>
                 </Link>
               </Text>
-              <Box
-                position="absolute"
-                top={-(rows + 2)}
-                left={0}
-                display="none"
-                hover={{ display: 'flex' }}
-                flexDirection="column"
-                borderStyle="round"
-                borderColor={COLOR[info.state]}
-                paddingX={1}
-                backgroundColor={CARD_BG}
-              >
-                <Text>
-                  <Text bold color={COLOR[info.state]}>{`${iconOf(info)} ${ref.label} `}</Text>
-                  <Text bold color={INK.pillText} backgroundColor={COLOR[info.state]}>{` ${WORD[info.state].toUpperCase()} `}</Text>
-                  <Text color={INK.muted}>{info.kind === 'pr' ? '  pull request' : '  issue'}</Text>
-                </Text>
-                <Text>
-                  <Link href={ref.url}>
-                    <Text bold color={INK.title}>{c.title}</Text>
-                  </Link>
-                </Text>
-                <Text>
-                  {c.meta.flatMap((m, j) => [
-                    ...(j > 0 ? [<Text color={INK.muted}>{'  '}</Text>] : []),
-                    <Text color={m.color} bold={m.bold === true}>{m.text}</Text>,
-                  ])}
-                </Text>
-                {c.labels.length > 0 && (
-                  <Text>
-                    {c.labels.flatMap((l, j) => [
-                      ...(j > 0 ? [<Text>{' '}</Text>] : []),
-                      <Text color={l.fg} backgroundColor={l.bg}>{l.text}</Text>,
-                    ])}
-                  </Text>
-                )}
-              </Box>
+              {cardBox($, e, ref, info, { position: 'absolute', top: -(rows + 2), left: 0, display: 'none', hover: { display: 'flex' } })}
             </Box>
           )
         })}
+      </Box>
+    </Box>
+  )
+}
+
+/** Which reference's card is open: the message it is in and the sighting. */
+type Open = { requestId: string; id: number } | undefined
+
+type Infos = Map<string, Info | null | undefined>
+type Reply = ResolveInput & { requestId: string; props: { isFirstOfReply: boolean } }
+
+/** Props with the absent ones left out, so none reaches the surface as undefined. */
+const only = <T extends object>(props: T): T =>
+  Object.fromEntries(Object.entries(props).filter(([, v]) => v !== undefined && v !== false)) as T
+
+/**
+ * One word of a block the mod draws. A word holding a known reference is a
+ * keyed Box: hovering it reveals the reference's card above the word.
+ */
+function drawWord($: EngineInterface, e: ResolveInput, w: Word, tags: Ref[], infos: Infos, bold: boolean) {
+  const { Box, Text, Link } = $.ui.resolve(e)
+  const refOf = (p: Piece) => (p.tag === undefined ? undefined : tags[p.tag])
+  const infoOf = (p: Piece) => {
+    const r = refOf(p)
+    return r ? (infos.get(r.key) ?? undefined) : undefined
+  }
+  const piece = (p: Piece) => {
+    const info = infoOf(p)
+    const isRef = p.tag !== undefined
+    const styled = (
+      <Text
+        {...only({
+          bold: bold || p.bold === true || isRef,
+          italic: p.italic === true,
+          strikethrough: p.strike === true,
+          color: info ? COLOR[info.state] : p.code ? 'permission' : undefined,
+        })}
+      >
+        {p.icon ? `${p.text} ${p.icon}` : p.text}
+      </Text>
+    )
+    const href = refOf(p)?.url ?? p.href
+    return href ? <Link href={href}>{styled}</Link> : styled
+  }
+  const ref = w.find(p => p.tag !== undefined && infoOf(p))
+  const words = (
+    <Text>
+      {w.map(piece)}
+      {' '}
+    </Text>
+  )
+  const r = ref ? refOf(ref) : undefined
+  const info = ref ? infoOf(ref) : undefined
+  if (!ref || !r || !info) return words
+  const rows = 3 + (card(info).labels.length ? 1 : 0)
+  return (
+    <Box key={`il-h${ref.tag}`}>
+      {words}
+      {cardBox($, e, r, info, { position: 'absolute', top: -(rows + 2), left: 0, display: 'none', hover: { display: 'flex' } })}
+    </Box>
+  )
+}
+
+/** A paragraph, heading or flat list, drawn word by word so the words wrap. */
+function drawBlock($: EngineInterface, e: ResolveInput, d: Drawn, tags: Ref[], infos: Infos) {
+  const { Box, Text } = $.ui.resolve(e)
+  const row = (ws: Word[], bold: boolean) => (
+    <Box flexDirection="row" flexWrap="wrap" flexShrink={1}>
+      {ws.map(w => drawWord($, e, w, tags, infos, bold))}
+    </Box>
+  )
+  if (d.kind === 'quote') {
+    return (
+      <Box flexDirection="row">
+        <Box width={1} flexShrink={0} marginRight={1} backgroundColor={INK.muted} />
+        <Box flexDirection="column" flexShrink={1}>
+          {drawBlock($, e, d.inner, tags, infos)}
+        </Box>
+      </Box>
+    )
+  }
+  if (d.kind === 'table') {
+    const line = (l: string, m: string, r: string) => <Text dimColor>{l + d.widths.map(w => '─'.repeat(w + 2)).join(m) + r}</Text>
+    const tr = (cs: Word[][], bold: boolean) => (
+      <Box flexDirection="row">
+        {cs.map((c, i) => (
+          <Box flexDirection="row">
+            <Text dimColor>{'│ '}</Text>
+            <Box width={(d.widths[i] ?? 0) + 1} flexShrink={0}>
+              {row(c, bold)}
+            </Box>
+          </Box>
+        ))}
+        <Text dimColor>{'│'}</Text>
+      </Box>
+    )
+    return (
+      <Box flexDirection="column">
+        {line('┌', '┬', '┐')}
+        {tr(d.header, true)}
+        {line('├', '┼', '┤')}
+        {d.rows.map(r => tr(r, false))}
+        {line('└', '┴', '┘')}
+      </Box>
+    )
+  }
+  if (d.kind !== 'list') return row(d.words, d.kind === 'heading')
+  return (
+    <Box flexDirection="column">
+      {d.items.map(it => (
+        <Box flexDirection="row" marginLeft={it.depth * 2}>
+          <Box flexShrink={0} marginRight={1}>
+            <Text>{it.marker}</Text>
+          </Box>
+          {row(it.words, false)}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+/**
+ * A reply drawn by the mod. Blocks with a known reference that the mod can
+ * draw (paragraphs, headings, flat lists) are drawn word by word, each
+ * reference revealing its card on hover. The rest stays markdown, whose
+ * reference links answer a plain click (ctrl/cmd-click still opens GitHub):
+ * the clicked one's card floats over the block after the one holding it.
+ */
+function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], infos: Infos, open: Open) {
+  const { Box, Text, Markdown } = $.ui.resolve(e)
+  const lines = text.split('\n')
+  const openId = open?.requestId === e.requestId ? open.id : undefined
+  const known = (id: number) => {
+    const r = tags[id]
+    return r ? (infos.get(r.key) ?? undefined) : undefined
+  }
+
+  // Blocks in order; neighbouring markdown blocks share one Markdown, except
+  // around the one holding the open card.
+  type Seg = { from: number; to: number; drawn?: Drawn; isOpen: boolean }
+  const segs: Seg[] = []
+  for (const [from, to] of blockRanges(lines)) {
+    const ids = [...lines.slice(from, to).join('\n').matchAll(/#il-(\d+)\)/g)].map(m => Number(m[1]))
+    const drawn = ids.some(id => known(id)) ? drawable(lines.slice(from, to)) : undefined
+    const isOpen = !drawn && openId !== undefined && ids.includes(openId)
+    const last = segs.at(-1)
+    if (!drawn && !isOpen && last && !last.drawn && !last.isOpen) last.to = to
+    else segs.push({ from, to, drawn, isOpen })
+  }
+
+  const openRef = openId === undefined ? undefined : tags[openId]
+  const openInfo = openId === undefined ? undefined : known(openId)
+  const clickCard = (place: Partial<BoxProps>) => (openRef && openInfo ? cardBox($, e, openRef, openInfo, place) : null)
+
+  return (
+    <Box flexDirection="row">
+      <Box width={2} flexShrink={0}>
+        <Text>{e.props.isFirstOfReply ? '⏺' : ' '}</Text>
+      </Box>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+        {segs.map((seg, i) => (
+          <Box flexDirection="column" marginTop={i ? 1 : 0}>
+            {seg.drawn ? (
+              drawBlock($, e, seg.drawn, tags, infos)
+            ) : (
+              <Markdown key={`il-md${i}`} text={lines.slice(seg.from, seg.to).join('\n')} onLinkPress={() => {}} />
+            )}
+            {segs[i - 1]?.isOpen ? clickCard({ position: 'absolute', top: 0, left: 0 }) : null}
+          </Box>
+        ))}
+        {segs.at(-1)?.isOpen ? clickCard({}) : null}
       </Box>
     </Box>
   )
@@ -130,6 +306,8 @@ export const register: Register = (on, options) => {
   const isEnhanced = options.enhancer === true
   const minutes = typeof options.cacheMinutes === 'number' && options.cacheMinutes > 0 ? options.cacheMinutes : 5
   const enhancer = createEnhancer(minutes * 60_000)
+  // The card a click opened (experiment, click-cards branch); one at a time.
+  let open: Open
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -154,8 +332,22 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     const p = await prepare($, enhancer, isEnhanced, repo, e.props.text)
     if (!p) return next(e)
-    const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
-    return p.shown.length ? drawBadges($, e, drawn, p.shown) : drawn
+    if (!isEnhanced || e.props.isSummary || p.shown.length === 0) {
+      const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
+      return p.shown.length ? drawBadges($, e, drawn, p.shown) : drawn
+    }
+    const { text, tags } = tagLinks(p.text)
+    return drawBadges($, e, drawReply($, e, text, tags, p.infos, open), p.shown)
+  })
+
+  // A plain click on a reference link in a reply: opens its card there, or
+  // closes it when it is the one open.
+  on('ui.press', { component: 'AssistantMessage' }, ($, e, next) => {
+    const id = e.element.startsWith('il-') && e.link ? tagOf(e.link.href) : undefined
+    if (id === undefined) return next(e)
+    open = open?.requestId === e.requestId && open.id === id ? undefined : { requestId: e.requestId, id }
+    $.ui.invalidate('ui.render')
+    return next(e)
   })
 
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {

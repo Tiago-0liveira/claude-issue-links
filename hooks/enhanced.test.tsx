@@ -17,24 +17,18 @@ for (const surface of ['terminal', 'desktop'] as const) {
   test(`${surface}: a known ref gets its emoji in the text and a badge with a hover card`, ON, async ($, on) => {
     mock.clock(on, { now: NOW })
     mock.store(on, { cache: CACHE })
-    const seen: string[] = []
-    on('ui.render', { component: 'AssistantMessage' }, (_, e, next) => {
-      seen.push(e.props.text)
-      return next(e)
-    })
-
     const ui = await $.ui.mount({
       plugin: 'issue-links',
       surface,
       component: 'AssistantMessage',
       props: { text: 'Merged #42, closed #17, new #9.', isFirstOfReply: true },
     })
-    expect(seen.at(-1)).toBe(
-      'Merged **[#42](https://github.com/acme/app/issues/42)** \uf419, ' +
-        'closed **[#17](https://github.com/acme/app/issues/17)** \uf41d, ' +
-        'new **[#9](https://github.com/acme/app/issues/9)**.',
-    )
     const tree = JSON.stringify(await ui.drawn())
+    expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+    expect(tree).toContain('"#42 \uf419"')
+    expect(tree).toContain('"il-h0"')
+    expect(tree).toContain('"il-h1"')
+    expect(tree).not.toContain('"il-h2"')
     expect(tree).toContain('\uf419 #42 merged')
     expect(tree).toContain('\uf41d #17 done')
     expect(tree).not.toContain(' #9 ')
@@ -47,8 +41,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(tree).toContain('#0E8A16')
     expect(tree).toContain('"display":"none"')
     const hrefs = (await ui.findAll({ type: 'Link' })).map(l => JSON.stringify(l))
-    expect(hrefs.filter(h => h.includes('issues/42'))).toHaveLength(2)
-    expect(hrefs.filter(h => h.includes('issues/17'))).toHaveLength(2)
+    expect(hrefs.filter(h => h.includes('issues/42'))).toHaveLength(4)
+    expect(hrefs.filter(h => h.includes('issues/17'))).toHaveLength(4)
     expect(tree).toContain('"hover":{"display":"flex"}')
     await ui.unmount()
   })
@@ -98,4 +92,31 @@ test('/issue-links reports the points this mod spent', ON, async ($, on) => {
   expect(text).toMatch(/today +3 pts +3 queries +9 refs/)
   expect(text).toMatch(/all time +12 pts/)
   expect(text).toContain('4100/5000 left')
+})
+
+test('terminal: a plain click on a link in an unusual block opens its card under it, a second closes it', ON, async ($, on) => {
+  mock.clock(on, { now: NOW })
+  mock.store(on, { cache: CACHE })
+  const ui = await $.ui.mount({
+    plugin: 'issue-links',
+    surface: 'terminal',
+    component: 'AssistantMessage',
+    props: { text: '```\nintro\n```\n\n- a\n  ```\n  x\n  ```\n  Merged #42 today.\n\n```\n#17\n```', isFirstOfReply: true },
+  })
+  const drawn = async () => JSON.stringify(await ui.drawn())
+  expect(await drawn()).toContain('il-md0')
+  expect(await drawn()).not.toContain('il-md1')
+  expect(await drawn()).not.toContain('"position":"absolute","top":0')
+
+  const link = { href: 'https://github.com/acme/app/issues/42#il-0' }
+  await $.ui.press({ plugin: 'issue-links', key: 'il-md0', link })
+  const opened = await drawn()
+  expect(opened).toContain('il-md0')
+  expect(opened).toContain('il-md1')
+  expect(opened).toContain('"position":"absolute","top":0')
+  expect(opened).toContain('feat(api): add search endpoint')
+
+  await $.ui.press({ plugin: 'issue-links', key: 'il-md0', link })
+  expect(await drawn()).not.toContain('il-md1')
+  await ui.unmount()
 })

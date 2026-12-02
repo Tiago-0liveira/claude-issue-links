@@ -81,3 +81,44 @@ export function questionText(questions: unknown[]): string {
   walk(questions)
   return out.join('\n')
 }
+
+// A link `linkify` made: `**[label](https://github.com/owner/repo/issues/n)**`.
+const LINKED = /\*\*\[([^\]\n]+)\]\((https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\)\*\*/g
+
+/**
+ * Linked markdown with each link's address made unique to its sighting
+ * (`#il-<n>` after it, a fragment GitHub ignores), and the ref each `n` is.
+ */
+export function tagLinks(text: string): { text: string; tags: Ref[] } {
+  const tags: Ref[] = []
+  const out = text.replace(LINKED, (_, label: string, url: string, repo: string, n: string) => {
+    tags.push({ label, url, key: `${repo}#${n}` })
+    return `**[${label}](${url}#il-${tags.length - 1})**`
+  })
+  return { text: out, tags }
+}
+
+/** The sighting a pressed address names (`…#il-3` is 3), else undefined. */
+export function tagOf(href: string): number | undefined {
+  const m = /#il-(\d+)$/.exec(href)
+  return m ? Number(m[1]) : undefined
+}
+
+/**
+ * The top-level blocks of markdown, as [first line, line after the last]:
+ * blocks end at blank lines outside fenced code.
+ */
+export function blockRanges(lines: string[]): [number, number][] {
+  const blocks: [number, number][] = []
+  let fence = false
+  let start = -1
+  lines.forEach((line, i) => {
+    if (/^\s*(```|~~~)/.test(line)) fence = !fence
+    if (!fence && line.trim() === '') {
+      if (start >= 0) blocks.push([start, i])
+      start = -1
+    } else if (start < 0) start = i
+  })
+  if (start >= 0) blocks.push([start, lines.length])
+  return blocks
+}

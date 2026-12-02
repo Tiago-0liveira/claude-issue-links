@@ -1,12 +1,12 @@
 {
   "name": "issue-links",
-  "version": "0.3.0",
-  "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, coloured badges and hover cards",
+  "version": "0.4.0",
+  "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards right on the text, and coloured badges",
   "userConfig": {
     "enhancer": {
       "type": "boolean",
       "title": "Show issue/PR state",
-      "description": "Look up each #N with gh: a state emoji after the link, coloured badges under the message with a hover card (title, author, review, labels), and coloured links above questions.",
+      "description": "Look up each #N with gh: links coloured by state with a GitHub icon, a hover card on each reference in Claude's replies (title, author, review, labels), coloured badges under the message, and coloured links above questions.",
       "default": false
     },
     "cacheMinutes": {
