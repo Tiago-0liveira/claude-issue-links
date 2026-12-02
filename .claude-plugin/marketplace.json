@@ -1,0 +1,13 @@
+{
+  "name": "claude-issue-links",
+  "owner": {
+    "name": "Tiago Oliveira"
+  },
+  "plugins": [
+    {
+      "name": "issue-links",
+      "source": "./"
+    }
+  ],
+  "description": "issue-links: GitHub issue and PR references in Claude Code chat, as links with live state"
+}

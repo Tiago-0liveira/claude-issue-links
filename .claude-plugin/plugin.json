@@ -1,0 +1,32 @@
+{
+  "name": "issue-links",
+  "version": "0.3.0",
+  "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, coloured badges and hover cards",
+  "userConfig": {
+    "enhancer": {
+      "type": "boolean",
+      "title": "Show issue/PR state",
+      "description": "Look up each #N with gh: a state emoji after the link, coloured badges under the message with a hover card (title, author, review, labels), and coloured links above questions.",
+      "default": false
+    },
+    "cacheMinutes": {
+      "type": "number",
+      "title": "Cache minutes",
+      "description": "How long a looked-up issue or PR is reused before gh is asked again.",
+      "default": 5,
+      "min": 1
+    },
+    "defaultRepo": {
+      "type": "string",
+      "title": "Fallback repo",
+      "description": "owner/repo a bare #1234 points at when the session's folder is not in a GitHub repo (otherwise the folder's origin remote is used). Empty: bare #N stays plain there.",
+      "default": ""
+    }
+  },
+  "author": {
+    "name": "Tiago Oliveira"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Tiago-0liveira/claude-issue-links",
+  "homepage": "https://github.com/Tiago-0liveira/claude-issue-links"
+}
