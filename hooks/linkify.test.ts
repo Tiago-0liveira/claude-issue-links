@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { findRefs, linkify, questionText, refsInMarkdown, repoOfRemote, blockRanges, tagLinks, tagOf } from './linkify'
+import { findRefs, linkify, questionText, refSpans, refsInMarkdown, repoOfRemote, blockRanges, tagLinks, tagOf } from './linkify'
 
 const url = (n: number, repo = 'acme/app') => `https://github.com/${repo}/issues/${n}`
 
@@ -71,4 +71,14 @@ test('tagLinks makes each sighting unique, blockRanges cut at blank lines outsid
 
   const md = 'a\n\n```\nx\n\ny #il-0)\n```\n\nb #il-1)\nc\n\nd'
   expect(blockRanges(md.split('\n'))).toEqual([[0, 1], [2, 7], [8, 10], [11, 12]])
+})
+
+test('refSpans finds each reference where it stands, by the rules linkify uses', () => {
+  const text = 'rebase onto #27, not `#3` or https://x.y/#4; see o/r#5 and #27'
+  expect(refSpans(text, 'acme/app').map(s => [text.slice(s.start, s.end), s.ref.key])).toEqual([
+    ['#27', 'acme/app#27'],
+    ['o/r#5', 'o/r#5'],
+    ['#27', 'acme/app#27'],
+  ])
+  expect(refSpans('#9 and a/b#1', '').map(s => s.ref.key)).toEqual(['a/b#1'])
 })

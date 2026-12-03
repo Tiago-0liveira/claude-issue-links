@@ -57,6 +57,22 @@ export function refsInMarkdown(text: string, defaultRepo = DEFAULT_REPO): Ref[] 
   return unique(refs)
 }
 
+/** Each reference `linkify` would link in markdown, with where it stands: `[start, end)` in UTF-16 units. */
+export function refSpans(text: string, defaultRepo = DEFAULT_REPO): { start: number; end: number; ref: Ref }[] {
+  const out: { start: number; end: number; ref: Ref }[] = []
+  let at = 0
+  text.split(KEEP).forEach((part, i) => {
+    if (i % 2 === 0)
+      for (const m of part.matchAll(REF)) {
+        const [label, repo, n = ''] = m
+        if (!repo && !defaultRepo) continue
+        out.push({ start: at + m.index, end: at + m.index + label.length, ref: toRef(label, repo, n, defaultRepo) })
+      }
+    at += part.length
+  })
+  return out
+}
+
 /** The references in plain text (no markdown), first sighting first, once each. */
 export function findRefs(text: string, defaultRepo = DEFAULT_REPO): Ref[] {
   const refs: Ref[] = []

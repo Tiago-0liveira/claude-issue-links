@@ -26,12 +26,25 @@ The cards work in paragraphs, headings, lists (nested ones too), quotes and tabl
 <img src="assets/card-table-closed.png" width="334" alt="Card for closed PR #42 in a table">
 </p>
 
+**The card shows where an issue sits.** When it has a parent, blockers, sub-issues or a PR that closes it, the card grows into a stack inside one frame in its state colour:
+
+- the parent on top;
+- "blocked by" and "blocks" rows on the card itself;
+- the sub-issues beside it, with a progress bar and `+N more` past the cap, in GitHub's own order. They go on the right, else on the left, else under the card when the window is too narrow;
+- "closed by" under it.
+
+A PR's card lists the issues it closes, and the ones its description says it "contributes to". Every number in the stack is a link, and items that are no longer open are dim. Each part has its own switch in the settings.
+
 **A badge row under each message** sums up every reference in it, and each badge has the same card on hover. Questions Claude asks you get a row of coloured references above the question box as well.
+
+**`#` in the prompt suggests references.** This branch's open PR comes first, then the references mentioned in this session, then their parents, blockers, sub-issues and linked PRs. Each row says why it is there (`this branch`, `sub-issue of #26`, `blocks #26, #27`). Type digits to match a number or words to match a title; a number not seen yet is looked up. `#26/` lists everything related to #26 in the order the card shows it, past the cap too. Taking a row writes the plain `#27`.
+
+**References in your draft take their state colour**, with the icon and state written after them in dim text. That text is only drawn: what you send is the plain `#27`.
 
 ## Why it's nice
 
 - **No setup per repo.** A bare `#1234` links to the GitHub repo of the folder Claude Code runs in. `owner/repo#1234` works anywhere.
-- **Light on your API quota.** References seen at about the same time share one GraphQL query per repo (up to 50 numbers, usually 1 point), and results are cached across sessions. `/issue-links` shows what the mod has spent.
+- **Light on your API quota.** References seen at about the same time share one GraphQL query per repo, relations included: 1 point for 10 numbers, 2 for 25, 3 for 50. Results are cached across sessions. `/issue-links` shows what the mod has spent.
 - **Display only.** The stored conversation, what Claude reads and `/copy` all keep the plain `#1234`. Code blocks, inline code and existing links are left alone.
 
 ## Install
@@ -49,6 +62,8 @@ Answer `y` to add the marketplace and pick the user scope. Links work right away
 | Show issue/PR state | off | Looks each reference up with `gh` for icons, badges and hover cards |
 | Badges under messages | all | The row of references under a message: `all`; `without hover` keeps only references with no hover card in the text (your own messages, blocks left as plain markdown); `off` hides the row. The row above a question always shows |
 | Cache minutes | 5 | How long a looked-up issue or PR is reused before asking GitHub again |
+| Sub-issues shown | 8 | How many sub-issues the card lists before `+N more`, in GitHub's order. At most 20, as more would cost more points; `#N/` in the prompt reaches the rest |
+| Stack: parent, blockers, sub-issues, linked PRs | on | One switch per part of the stack around the card. Off only hides that part there: `#` and `#N/` still list it. With all four off the card is as before |
 | Fallback repo | empty | `owner/repo` for a bare `#1234` outside a GitHub repo; empty leaves it as plain text |
 
 ## Commands
@@ -71,6 +86,8 @@ Answer `y` to add the marketplace and pick the user scope. Links work right away
 - Blocks the mod can't redraw (a list item holding code, a table wider than 120 columns) stay as Claude Code draws them. There, a plain click on a reference opens its card under the block, after a short pause while Claude Code rules out a double-click.
 - Redrawn blocks aim to match Claude Code's own drawing, but small differences are possible (inline code colour, list markers).
 - Tool output, such as what `gh` or `git log` printed, is left as it was.
+- Autocomplete rows are plain text in Claude Code: they show the icon, not its colour. Only tokens that start with `#` are completed.
+- A PR that only "contributes to" an issue shows on the PR's card, not on the issue's: GitHub lists it from the PR's side only.
 
 ## Development
 
@@ -79,11 +96,11 @@ The mod is a Claude Code hooks module in `hooks/`:
 | File | What it does |
 |---|---|
 | `linkify.ts` | Finds references and turns them into links |
-| `github.ts` | Builds the batched GraphQL query and reads the answer |
-| `enhancer.ts` | Cache, lookup queue and points counter |
+| `github.ts` | Builds the batched GraphQL query (relations included) and reads the answer |
+| `enhancer.ts` | Cache, lookup queue, points counter, and the branch PR and `#N/` lookups |
 | `inline.ts` | Reads the markdown blocks the mod redraws |
-| `look.ts` | Icons, colours and the hover card |
-| `register.tsx` | The hooks: replies with hover cards, badges, question dialogs, `/issue-links` |
+| `look.ts` | Icons, colours, the hover card and the stack around it |
+| `register.tsx` | The hooks: replies with hover cards, badges, question dialogs, `/issue-links`, `#` autocomplete, the draft's colours |
 
 ```
 claude plugin validate .

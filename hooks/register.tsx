@@ -1,9 +1,9 @@
-import type { BoxProps, EngineInterface, Register, RenderElement, RenderNode, ResolveInput } from 'claude-code'
+import type { BoxProps, EngineInterface, PromptAutocompleteSuggestion, PromptDecoration, Register, RenderElement, RenderNode, ResolveInput } from 'claude-code'
 import { createEnhancer, dayOf, type Enhancer, type Io } from './enhancer'
-import type { Info } from './github'
+import { capOf, type Info, type Rel } from './github'
 import { drawable, lineUp, type Drawn, type Piece, type Word } from './inline'
-import { blockRanges, findRefs, linkify, questionText, refsInMarkdown, repoOfRemote, tagLinks, tagOf, type Ref } from './linkify'
-import { badgeText, CARD_BG, cells, COLOR, fitCard, iconOf, INK, placeAbove, WORD } from './look'
+import { blockRanges, findRefs, linkify, questionText, refsInMarkdown, refSpans, repoOfRemote, tagLinks, tagOf, type Ref } from './linkify'
+import { badgeText, CARD_BG, cells, COLOR, cutCells, fitCard, iconOf, INK, placeAbove, relLabel, stackOf, WORD, type Parts, type Seg, type Stack } from './look'
 
 // At most this many references get a link above a question (12 rows there)
 // or a badge under a message.
@@ -28,9 +28,17 @@ export const ioOf = ($: EngineInterface): Io => ({
  * included), `null` for a number GitHub does not have, absent while unknown.
  */
 async function known($: EngineInterface, enhancer: Enhancer, isEnhanced: boolean, refs: Ref[]) {
-  return isEnhanced && refs.length > 0
-    ? await enhancer.peek(ioOf($), refs.map(r => r.key))
-    : new Map<string, Info | null | undefined>()
+  if (!isEnhanced || refs.length === 0) return new Map<string, Info | null | undefined>()
+  // What `#` suggests first: the refs this session drew.
+  enhancer.saw(refs.map(r => r.key))
+  return await enhancer.peek(ioOf($), refs.map(r => r.key))
+}
+
+/** The issues known PRs say they contribute to, peeked too: their state is not in the PR's answer. */
+async function withContributed($: EngineInterface, enhancer: Enhancer, infos: Infos): Promise<Infos> {
+  const more = [...infos.values()].flatMap(i => i?.rel?.contributesTo?.map(r => `${r.repo}#${r.number}`) ?? []).filter(k => !infos.has(k))
+  if (more.length === 0) return infos
+  return new Map([...infos, ...(await enhancer.peek(ioOf($), [...new Set(more)]))])
 }
 
 /** The GitHub repo of the session's folder: git looks there and up its parents. */
@@ -52,7 +60,7 @@ let drawnAt: number | undefined
 async function prepare($: EngineInterface, enhancer: Enhancer, isEnhanced: boolean, repo: string, text: string) {
   const refs = refsInMarkdown(text, repo)
   if (refs.length === 0) return undefined
-  const infos = await known($, enhancer, isEnhanced, refs)
+  const infos = await withContributed($, enhancer, await known($, enhancer, isEnhanced, refs))
   if ([...infos.values()].some(Boolean)) drawnAt = await $.clock.now()
   const linked = linkify(text, repo, ref => {
     const info = infos.get(ref.key)
@@ -130,23 +138,88 @@ function cardBox($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, plac
   )
 }
 
-/** The card a reference shows above `at`, for a hover (`reveal`) or always. */
-function cardAbove($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, at: At, reveal: boolean) {
+// Which parts of the stack the settings show (see `register`).
+let parts: Parts = { parent: true, blockers: true, subIssues: true, links: true }
+
+/**
+ * The stack of a reference at `at`: its card with the parent, blockers,
+ * sub-issues and links the settings show, laid out for that column; none when
+ * there is nothing but the card. Every place that shows a card draws this.
+ */
+const stackFor = (ref: Ref, info: Info, infos: Infos, at: At): Stack | undefined =>
+  stackOf(info, ref, {
+    col: at.col,
+    columns: at.columns,
+    edge: EDGE,
+    max: Math.min(CARD_MAX, at.columns - EDGE),
+    parts,
+    known: key => infos.get(key) ?? undefined,
+    now: drawnAt,
+  })
+
+/** One run of a stack's row: its look, and a link when it names an issue or PR. */
+function segOf($: EngineInterface, e: ResolveInput, seg: Seg) {
+  const { Text, Link } = $.ui.resolve(e)
+  const text = (
+    <Text {...only({ color: seg.color, backgroundColor: seg.bg, bold: seg.bold === true, dimColor: seg.dim === true })}>{seg.text}</Text>
+  )
+  return seg.href ? <Link href={seg.href}>{text}</Link> : text
+}
+
+/**
+ * A stack as drawn: one Box the size of its frame, holding a Box per run of
+ * cells each row paints (`Run`), so the cells outside the sections stay see-through
+ * (no fill, no spaces). The outline is text (see `frameOf`).
+ */
+function stackBox($: EngineInterface, e: ResolveInput, stack: Stack, place: Partial<BoxProps>) {
+  const { Box, Text } = $.ui.resolve(e)
+  return (
+    <Box {...place} width={stack.frame.width} height={stack.frame.height} flexShrink={0}>
+      {stack.frame.rows.flatMap((runs, y) =>
+        runs.map(run => (
+          <Box
+            position="absolute"
+            top={y}
+            left={run.x}
+            width={run.segs.reduce((n, g) => n + cells(g.text), 0)}
+            height={1}
+            backgroundColor={CARD_BG}
+          >
+            <Text wrap="truncate">{run.segs.map(seg => segOf($, e, seg))}</Text>
+          </Box>
+        )),
+      )}
+    </Box>
+  )
+}
+
+/** The stack (or card) a reference shows above `at`, for a hover (`reveal`) or always. */
+function cardAbove($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, infos: Infos, at: At, reveal: boolean) {
+  const hidden = (place: Partial<BoxProps>): Partial<BoxProps> => (reveal ? { ...place, display: 'none', hover: { display: 'flex' } } : place)
+  const stack = stackFor(ref, info, infos, at)
+  // Its bottom line on the row above the reference, as the card's.
+  if (stack) return stackBox($, e, stack, hidden({ position: 'absolute', top: stack.top, left: stack.place.left - at.col }))
   const c = fitCard(info, ref.label, Math.min(CARD_MAX, at.columns - EDGE), drawnAt)
-  const place = above(at, c.width, c.height)
-  return cardBox($, e, ref, info, reveal ? { ...place, display: 'none', hover: { display: 'flex' } } : place, at.columns)
+  return cardBox($, e, ref, info, hidden(above(at, c.width, c.height)), at.columns)
+}
+
+/** The stack (or card) a click opens under a block, in the flow: placed as from the block's first column. */
+function cardUnder($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, infos: Infos, columns: number, col: number) {
+  const stack = stackFor(ref, info, infos, { col: 0, columns: columns - col })
+  if (stack) return stackBox($, e, stack, { marginTop: 1, marginLeft: stack.place.left })
+  return cardBox($, e, ref, info, { marginTop: 1 }, columns)
 }
 
 /** The message as drawn, with its badges under it when it keeps any. */
-function withBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns: number } }, drawn: RenderElement, shown: Shown[]): RenderElement {
-  return shown.length ? drawBadges($, e, drawn, shown) : drawn
+function withBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns: number } }, drawn: RenderElement, shown: Shown[], infos: Infos): RenderElement {
+  return shown.length ? drawBadges($, e, drawn, shown, infos) : drawn
 }
 
 /**
  * The message as drawn, then the badges, laid out in lines by the mod so
  * each one's column is known: a link each, revealing its card above it.
  */
-function drawBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns: number } }, drawn: RenderNode, shown: Shown[]) {
+function drawBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns: number } }, drawn: RenderNode, shown: Shown[], infos: Infos) {
   const { Box, Text, Link } = $.ui.resolve(e)
   const columns = e.viewport?.columns ?? 80
   const LEFT = 2
@@ -176,7 +249,7 @@ function drawBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns
                   <Text color={COLOR[s.info.state]}>{text}</Text>
                 </Link>
               </Text>
-              {cardAbove($, e, s.ref, s.info, { col: LEFT + c, columns }, true)}
+              {cardAbove($, e, s.ref, s.info, infos, { col: LEFT + c, columns }, true)}
             </Box>
           ))}
         </Box>
@@ -227,7 +300,7 @@ function drawWord($: EngineInterface, e: ResolveInput, w: Word, tags: Ref[], inf
   return (
     <Box key={`il-h${ref.tag}`} flexShrink={0}>
       {words}
-      {cardAbove($, e, r, info, at, true)}
+      {cardAbove($, e, r, info, infos, at, true)}
     </Box>
   )
 }
@@ -340,7 +413,7 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
 
   const openRef = openId === undefined ? undefined : tags[openId]
   const openInfo = openId === undefined ? undefined : known(openId)
-  const clickCard = (place: Partial<BoxProps>) => (openRef && openInfo ? cardBox($, e, openRef, openInfo, place, columns) : null)
+  const clickCard = () => (openRef && openInfo ? cardUnder($, e, openRef, openInfo, infos, columns, COL) : null)
 
   const node = (
     <Box flexDirection="row">
@@ -355,7 +428,7 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
             ) : (
               <Markdown key={`il-md${i}`} text={lines.slice(seg.from, seg.to).join('\n')} onLinkPress={() => {}} />
             )}
-            {seg.isOpen ? clickCard({ marginTop: 1 }) : null}
+            {seg.isOpen ? clickCard() : null}
           </Box>
         ))}
       </Box>
@@ -378,9 +451,20 @@ export const register: Register = (on, options) => {
   const badged = (shown: Shown[], hovered?: Set<string>) =>
     badges === 'off' ? [] : badges === 'without hover' && hovered ? shown.filter(s => !hovered.has(s.ref.key)) : shown
   const minutes = typeof options.cacheMinutes === 'number' && options.cacheMinutes > 0 ? options.cacheMinutes : 5
-  const enhancer = createEnhancer(minutes * 60_000)
+  const enhancer = createEnhancer(minutes * 60_000, undefined, capOf(options.subIssueCap))
+  // Each part of the stack has its own switch; off only hides it there: the
+  // query still asks it, and # and #N/ still list it.
+  parts = {
+    parent: options.showParent !== false,
+    blockers: options.showBlockers !== false,
+    subIssues: options.showSubIssues !== false,
+    links: options.showLinks !== false,
+  }
   // The card a click opened (experiment, click-cards branch); one at a time.
   let open: Open
+  // What the draft's paint and the `#` typeahead keep between calls.
+  const draft: Draft = { enhancer, repo: () => repo, isPainted: false, isWaiting: false }
+  const typeahead: Typeahead = { enhancer, repo: () => repo, branch: { at: -Infinity } }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -393,7 +477,8 @@ export const register: Register = (on, options) => {
     // (the store busy) is retried at the next start and must not stop this one.
     await enhancer.migrate(ioOf($)).catch(() => {})
     repo = (await detectRepo($)) ?? fallback
-    if (isEnhanced) $.clock.every(FLUSH_MS, () => void enhancer.flush(ioOf($)))
+    // A lookup landing also repaints the draft's refs that were waiting on it.
+    if (isEnhanced) $.clock.every(FLUSH_MS, () => void enhancer.flush({ ...ioOf($), redraw: () => (ioOf($).redraw(), void draftLanded($, draft)) }))
 
     return next(e)
   })
@@ -411,11 +496,11 @@ export const register: Register = (on, options) => {
     if (!p) return next(e)
     if (!isEnhanced || e.props.isSummary || p.shown.length === 0) {
       const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
-      return withBadges($, e, drawn, badged(p.shown))
+      return withBadges($, e, drawn, badged(p.shown), p.infos)
     }
     const { text, tags } = tagLinks(p.text)
     const { node, hovered } = drawReply($, e, text, tags, p.infos, open)
-    return withBadges($, e, node, badged(p.shown, hovered))
+    return withBadges($, e, node, badged(p.shown, hovered), p.infos)
   })
 
   // A plain click on a reference link in a reply: opens its card there, or
@@ -432,7 +517,7 @@ export const register: Register = (on, options) => {
     const p = await prepare($, enhancer, isEnhanced, repo, e.props.text)
     if (!p) return next(e)
     const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
-    return withBadges($, e, drawn, badged(p.shown))
+    return withBadges($, e, drawn, badged(p.shown), p.infos)
   })
 
   // Question dialog: its text is drawn plain, so the links go in a row above
@@ -465,6 +550,267 @@ export const register: Register = (on, options) => {
       </Box>
     )
   })
+
+  // `#` suggests refs and `#N/` walks N's relations; refs in the draft take
+  // their state colour. Both need gh, so both come with the enhancer. The
+  // typeahead's rows are plain strings: the icon glyph shows, not its colour.
+  if (!isEnhanced) return
+
+  on('prompt.autocomplete', { token: /^#/ }, async ($, e, next) => {
+    const base = await next(e)
+    const mine = await typeaheadRows($, typeahead, e.token).catch(() => [])
+    return { suggestions: [...base.suggestions, ...mine] }
+  })
+
+  on('prompt.edit', async ($, e, next) => {
+    const r = await next(e)
+    const decorations = await draftEdited($, draft, r.text)
+    return decorations.length ? { ...r, decorations: [...(r.decorations ?? []), ...decorations] } : r
+  })
+
+  on('prompt.change', async ($, e, next) => {
+    const r = await next(e)
+    await draftChanged($, draft, e.text)
+    return r
+  })
+}
+
+// --- The draft: refs in the prompt box in their state colour ---
+
+/**
+ * The draft's paint: refs in the prompt box in their state colour, never
+ * changing the draft. Each known ref is bold in its colour, its icon and
+ * state word drawn after it, dim (virtual text, so what is sent is the plain
+ * `#27`). A ref not known yet is peeked and painted once its lookup lands.
+ *
+ * An edit's answer carries the decorations for the text it leaves; a change
+ * no edit carried (history, a fill) and a lookup landing paint with
+ * `$.prompt.paint`. A lookup paints only the refs that edit's answer did not,
+ * so no ref gets its word twice, and an edit takes back what was painted.
+ */
+type Draft = {
+  enhancer: Enhancer
+  repo: () => string
+  /** The draft an edit's answer decorated, and the refs it did. */
+  lastEdit?: { text: string; keys: Set<string> }
+  isPainted: boolean
+  /** Whether a ref in the draft waits on its lookup. */
+  isWaiting: boolean
+}
+
+/** The decorations for `text`, by the ref they paint. */
+async function decorate($: EngineInterface, d: Draft, text: string) {
+  const spans = refSpans(text, d.repo())
+  const infos = spans.length ? await d.enhancer.peek(ioOf($), [...new Set(spans.map(s => s.ref.key))]) : new Map<string, Info | null | undefined>()
+  d.isWaiting = spans.some(s => infos.get(s.ref.key) === undefined)
+  return spans.flatMap(({ start, end, ref }) => {
+    const info = infos.get(ref.key)
+    if (!info) return []
+    const color = COLOR[info.state]
+    const decorations: PromptDecoration[] = [
+      { start, end, color, bold: true },
+      { start: end, end, virtualText: ` ${iconOf(info)} ${WORD[info.state]}`, color, dimColor: true },
+    ]
+    return [{ key: ref.key, decorations }]
+  })
+}
+
+/** Paints `text`, but the refs in `skip`; computed again from the box when the draft moved on meanwhile. */
+async function paintDraft($: EngineInterface, d: Draft, text: string, skip?: Set<string>) {
+  for (let tries = 0; tries < 2; tries++) {
+    const decorations = (await decorate($, d, text)).flatMap(x => (skip?.has(x.key) ? [] : x.decorations))
+    const painted = await $.prompt.paint({ text, decorations })
+    if (painted.isPainted) {
+      d.isPainted = decorations.length > 0
+      return
+    }
+    if (!painted.text || painted.text === text) return
+    text = painted.text
+    skip = undefined
+  }
+}
+
+/** The decorations an edit's answer carries for the text it leaves; what `paint` put there goes. */
+async function draftEdited($: EngineInterface, d: Draft, text: string): Promise<PromptDecoration[]> {
+  if (d.isPainted) {
+    d.isPainted = false
+    await $.prompt.paint({ decorations: [] }).catch(() => {})
+  }
+  const found = await decorate($, d, text)
+  d.lastEdit = { text, keys: new Set(found.map(x => x.key)) }
+  return found.flatMap(x => x.decorations)
+}
+
+/** A change no edit carried: the whole draft painted again. */
+async function draftChanged($: EngineInterface, d: Draft, text: string) {
+  d.lastEdit = undefined
+  await paintDraft($, d, text).catch(() => {})
+}
+
+/** A lookup landed: the refs that waited on it, painted from the box as it reads now. */
+async function draftLanded($: EngineInterface, d: Draft) {
+  if (!d.isWaiting) return
+  const box = await $.prompt.read().catch(() => undefined)
+  if (!box) return
+  await paintDraft($, d, box.text, d.lastEdit?.text === box.text ? d.lastEdit.keys : undefined).catch(() => {})
+}
+
+// --- `#` autocomplete ---
+
+// The typeahead may wait this long for a lookup; after it, it answers with what it has.
+const TYPEAHEAD_MS = 1_500
+// `#` suggests at most this many rows; `#N/` lists all of N's relations.
+const MAX_ROWS = 10
+// The branch name is read again after this long.
+const BRANCH_MS = 5_000
+
+type Row = PromptAutocompleteSuggestion & { key: string; title?: string; number: number }
+
+/** A row: what taking it writes (`#27`, or `owner/repo#27` in another repo), the icon and title, and why it is there. */
+function rowOf(key: string, home: string, info: Pick<Info, 'kind' | 'state' | 'title'> | undefined, description: string): Row {
+  const [repo = '', n = ''] = key.split('#')
+  const text = relLabel({ repo, number: Number(n) }, home)
+  return {
+    key,
+    number: Number(n),
+    text,
+    label: info ? `${text} ${iconOf(info)} ${cutCells(info.title, 50)}` : text,
+    description,
+    ...(info ? { title: info.title } : {}),
+  }
+}
+
+/** Whether a row matches what follows `#`: digits the number's start, other text a word of the title. */
+function matches(row: Row, query: string): boolean {
+  if (!query) return true
+  if (/^\d+$/.test(query)) return String(row.number).startsWith(query)
+  const esc = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return row.title !== undefined && new RegExp(`(^|[^\\p{L}\\p{N}])${esc}`, 'iu').test(row.title)
+}
+
+/** What the plain typeahead row says of a relation, from the related item's side. */
+const RELATION: { key: keyof NonNullable<Info['rel']>; of: string; walk: string }[] = [
+  { key: 'parent', of: 'parent of', walk: 'parent' },
+  { key: 'blockedBy', of: 'blocks', walk: 'blocked by' },
+  { key: 'blocking', of: 'blocked by', walk: 'blocks' },
+  { key: 'subIssues', of: 'sub-issue of', walk: 'sub-issue' },
+  { key: 'closedBy', of: 'closes', walk: 'closed by' },
+  { key: 'closes', of: 'closed by', walk: 'closes' },
+  { key: 'contributesTo', of: 'contributed to by', walk: 'contributes to' },
+]
+
+/** An issue or PR's related items in the stack's order, each with the relation's place in RELATION. */
+function relatedOf(rel: NonNullable<Info['rel']>): { item: Rel | { repo: string; number: number }; at: number }[] {
+  return RELATION.flatMap((r, at) => {
+    const v = rel[r.key]
+    const items = !v ? [] : Array.isArray(v) ? v : 'items' in v ? v.items : [v]
+    return items.map(item => ({ item, at }))
+  })
+}
+
+/** What the `#` typeahead keeps between calls: the branch name as last read. */
+type Typeahead = { enhancer: Enhancer; repo: () => string; branch: { at: number; name?: string } }
+
+/** The checked-out branch, as git names it; none when detached or not a git folder. */
+async function currentBranch($: EngineInterface, t: Typeahead, now: number) {
+  if (now - t.branch.at < BRANCH_MS) return t.branch.name
+  try {
+    const ran = await $.process.run(['git', 'branch', '--show-current'], { timeoutMs: 5_000 })
+    t.branch = { at: now, name: ran.exitCode === 0 ? ran.stdout.trim() || undefined : undefined }
+  } catch {
+    t.branch = { at: now }
+  }
+  return t.branch.name
+}
+
+/** `#`, `#<text>` and `#<digits>`: the branch PR, this session's refs, their relations, and a typed number. */
+async function candidates($: EngineInterface, t: Typeahead, query: string, until: Promise<unknown>): Promise<Row[]> {
+  const io = ioOf($)
+  const home = t.repo()
+  const rows: Row[] = []
+  const seen = new Set<string>()
+  const add = (r: Row) => {
+    if (seen.has(r.key)) return
+    seen.add(r.key)
+    rows.push(r)
+  }
+  const name = await Promise.race([currentBranch($, t, await io.now()), until.then(() => undefined)])
+  const pr = name ? await Promise.race([t.enhancer.branchPr(io, home, name), until.then(() => undefined)]) : undefined
+  // The PR goes through the batched lookup: its title once known, its number until then.
+  if (pr) {
+    const key = `${home}#${pr}`
+    add(rowOf(key, home, (await t.enhancer.settle(io, [key], until)).get(key) ?? undefined, 'this branch'))
+  }
+  const session = t.enhancer.recent()
+  const infos = await t.enhancer.peek(io, session)
+  for (const key of session) add(rowOf(key, home, infos.get(key) ?? undefined, 'in this session'))
+  // Their relations: one row each, saying how it relates to which of them.
+  const related = new Map<string, { info?: Pick<Info, 'kind' | 'state' | 'title'>; at: number; of: string[] }>()
+  for (const key of session) {
+    const rel = infos.get(key)?.rel
+    if (!rel) continue
+    const label = rowOf(key, home, undefined, '').text
+    for (const { item, at } of relatedOf(rel)) {
+      const k = `${item.repo}#${item.number}`
+      if (seen.has(k)) continue
+      const held = related.get(k)
+      if (held && held.at === at) held.of.push(label)
+      else if (!held) related.set(k, { info: 'title' in item ? item : undefined, at, of: [label] })
+    }
+  }
+  for (const [k, r] of related) add(rowOf(k, home, r.info, `${RELATION[r.at]?.of} ${r.of.join(', ')}`))
+  const out = rows.filter(r => matches(r, query))
+  // A number typed in full that is none of these: looked up, first once known.
+  if (/^\d+$/.test(query) && home && !seen.has(`${home}#${Number(query)}`)) {
+    const key = `${home}#${Number(query)}`
+    const info = (await t.enhancer.settle(io, [key], until)).get(key)
+    if (info) out.unshift(rowOf(key, home, info, `${WORD[info.state]} ${info.kind === 'pr' ? 'PR' : 'issue'}`))
+  }
+  return out.slice(0, MAX_ROWS)
+}
+
+/** `#N/` and `#N/<text>`: N's relations in the stack's order, N looked up first if needed, and past the cap. */
+async function walk($: EngineInterface, t: Typeahead, n: number, query: string, until: Promise<unknown>): Promise<Row[]> {
+  const io = ioOf($)
+  const home = t.repo()
+  const key = `${home}#${n}`
+  const info = (await t.enhancer.settle(io, [key], until)).get(key)
+  const rel = info?.rel
+  if (!rel) return []
+  const past = (p: { total: number; items: Rel[] } | undefined) => (p ? p.total > p.items.length : false)
+  const more = past(rel.subIssues) || past(rel.blockedBy) || past(rel.blocking) ? await Promise.race([t.enhancer.more(io, key), until.then(() => undefined)]) : undefined
+  // Only the lists past the cap take the longer answer.
+  const longer = <P extends { total: number; items: Rel[] }>(p: P | undefined, items: Rel[] | undefined) =>
+    p && items && past(p) ? { ...p, items } : p
+  const all = more
+    ? { ...rel, subIssues: longer(rel.subIssues, more.subIssues), blockedBy: longer(rel.blockedBy, more.blockedBy), blocking: longer(rel.blocking, more.blocking) }
+    : rel
+  const items = relatedOf(all)
+  // "Contributes to" items carry no state: what the cache knows of them.
+  const known = await t.enhancer.peek(io, items.flatMap(({ item }) => ('title' in item ? [] : [`${item.repo}#${item.number}`])))
+  return items
+    .map(({ item, at }) => {
+      const k = `${item.repo}#${item.number}`
+      const info = 'title' in item ? item : (known.get(k) ?? undefined)
+      const name = RELATION[at]?.walk ?? ''
+      return rowOf(k, home, info, at === 0 || !info ? name : `${name} · ${WORD[info.state]}`)
+    })
+    .filter(r => matches(r, query))
+}
+
+/** The rows for a `#` token, within TYPEAHEAD_MS. */
+async function typeaheadRows($: EngineInterface, t: Typeahead, token: string): Promise<PromptAutocompleteSuggestion[]> {
+  if (!t.repo()) return []
+  // The wait ends when the rows are in: no timer is left behind.
+  const stop = typeof AbortController === 'function' ? new AbortController() : undefined
+  const until = $.clock.sleep(TYPEAHEAD_MS, stop ? { signal: stop.signal } : undefined).catch(() => {})
+  try {
+    const m = /^#(\d+)\/(.*)$/.exec(token)
+    const rows = m ? await walk($, t, Number(m[1]), m[2] ?? '', until) : await candidates($, t, token.slice(1), until)
+    return rows.map(({ text, label, description }) => ({ text, ...(label ? { label } : {}), ...(description ? { description } : {}) }))
+  } finally {
+    stop?.abort()
+  }
 }
 
 /** The `/issue-links` text: GitHub points this mod spent, its cache, GitHub's limit. */

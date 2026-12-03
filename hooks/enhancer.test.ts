@@ -636,3 +636,184 @@ test('6: clear carries on past a delete that fails, and keeps the points', async
   expect(io.redraws).toBe(1)
   expect((await A.snapshot(io)).stats.total).toEqual(totals(10, 10, 10))
 })
+
+// --- 0.6: relations ---
+
+/** An answer to the branch PR and #N/ queries, with the points they cost. */
+const extra = (cost: number) => (query: string) => {
+  const rateLimit = { cost, remaining: 4000, limit: 5000, resetAt: '2026-12-02T11:00:00Z' }
+  if (query.includes('associatedPullRequests')) return JSON.stringify({ data: { rateLimit, repository: { ref: { associatedPullRequests: { nodes: [{ number: 52 }] } } } } })
+  if (query.includes('subIssues(first: 50)')) {
+    const node = (n: number) => ({ number: n, title: `Sub ${n}`, state: 'OPEN', stateReason: null, repository: { nameWithOwner: 'o/r' } })
+    return JSON.stringify({ data: { rateLimit, repository: { issue: { subIssues: { nodes: [27, 28, 29].map(node) }, blockedBy: { nodes: [node(24)] }, blocking: { nodes: [] } } } } })
+  }
+  return reply(cost)(query)
+}
+
+test('the refs this session drew, most recent first, once each', () => {
+  const A = createEnhancer(TTL, 'a')
+  expect(A.recent()).toEqual([])
+  A.saw(['o/r#1', 'o/r#2'])
+  A.saw(['o/r#3', 'o/r#1'])
+  expect(A.recent()).toEqual(['o/r#3', 'o/r#1', 'o/r#2'])
+  // In memory only: another session (or a reload) starts empty.
+  expect(createEnhancer(TTL, 'b').recent()).toEqual([])
+  for (let i = 0; i < 80; i++) A.saw([`o/r#${100 + i}`])
+  expect(A.recent()).toHaveLength(50)
+  expect(A.recent()[0]).toBe('o/r#179')
+})
+
+test('the sub-issue cap reaches the query, clamped', async () => {
+  const io = fakeIo(reply(1))
+  const A = createEnhancer(TTL, 'a', 3)
+  await A.peek(io, ['o/r#1'])
+  await A.flush(io)
+  expect(io.queries[0]).toContain('subIssues(first: 3)')
+  const B = createEnhancer(TTL, 'b', 50)
+  await B.peek(io, ['o/r#2'])
+  await B.flush(io)
+  expect(io.queries[1]).toContain('subIssues(first: 20)')
+})
+
+test("the branch's PR: asked once, kept whole in branch:, shared, counted in this session's pts:", async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(extra(1), store)
+  const A = createEnhancer(TTL, 'a')
+  expect(await A.branchPr(a, 'o/r', 'feat/json')).toBe(52)
+  expect(store.get('branch:o/r:feat/json')).toEqual({ at: NOW, number: 52 })
+  expect(store.get(`pts:${dayOf(NOW)}:a`)).toEqual(totals(1, 1, 0))
+  expect(await A.branchPr(a, 'o/r', 'feat/json')).toBe(52)
+  expect(a.queries).toHaveLength(1)
+
+  // Another session reads it from the store, with no gh call.
+  const b = fakeIo(extra(1), store)
+  expect(await createEnhancer(TTL, 'b').branchPr(b, 'o/r', 'feat/json')).toBe(52)
+  expect(b.queries).toHaveLength(0)
+  // Past the cache time it is asked again; two asks at once share one query.
+  b.time += TTL
+  const B = createEnhancer(TTL, 'c')
+  expect(await Promise.all([B.branchPr(b, 'o/r', 'feat/json'), B.branchPr(b, 'o/r', 'feat/json')])).toEqual([52, 52])
+  expect(b.queries).toHaveLength(1)
+})
+
+test('a failed branch query answers nothing and is not asked again on every key', async () => {
+  const io = fakeIo(() => new Error('gh: not logged in'))
+  const A = createEnhancer(TTL, 'a')
+  expect(await A.branchPr(io, 'o/r', 'main')).toBeUndefined()
+  expect(await A.branchPr(io, 'o/r', 'main')).toBeUndefined()
+  expect(io.queries).toHaveLength(1)
+  expect(io.store.has('branch:o/r:main')).toBe(false)
+  expect(io.store.get('error')).toMatchObject({ message: 'gh: not logged in' })
+})
+
+test('#N/ past the cap: one query for N alone, kept whole in rel:, counted, reused for the cache time', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(extra(1), store)
+  const A = createEnhancer(TTL, 'a')
+  const more = await A.more(a, 'o/r#26')
+  expect(more?.subIssues.map(r => r.number)).toEqual([27, 28, 29])
+  expect(more?.blockedBy.map(r => r.number)).toEqual([24])
+  expect(a.queries[0]).toContain('issue(number: 26)')
+  expect(store.get('rel:o/r#26')).toEqual({ at: NOW, ...more })
+  expect(store.get(`pts:${dayOf(NOW)}:a`)).toEqual(totals(1, 1, 1))
+  await A.more(a, 'o/r#26')
+  expect(a.queries).toHaveLength(1)
+  const b = fakeIo(extra(1), store)
+  expect((await createEnhancer(TTL, 'b').more(b, 'o/r#26'))?.subIssues).toHaveLength(3)
+  expect(b.queries).toHaveLength(0)
+})
+
+test('all three kinds of query add up in one pts: key', async () => {
+  const io = fakeIo(extra(2))
+  const A = createEnhancer(TTL, 'a')
+  await A.peek(io, ['o/r#1'])
+  await A.flush(io)
+  await A.branchPr(io, 'o/r', 'main')
+  await A.more(io, 'o/r#26')
+  expect(io.store.get(`pts:${dayOf(NOW)}:a`)).toEqual(totals(6, 3, 2))
+  expect((await A.snapshot(io)).stats.total).toEqual(totals(6, 3, 2))
+})
+
+test('rel: and branch: keys are pruned with ref: keys after 24 h, and cleared with them; points stay', async () => {
+  const old = NOW - 25 * 60 * 60_000
+  const store = new Map<string, unknown>([
+    ['rel:o/r#1', { at: old, subIssues: [], blockedBy: [], blocking: [] }],
+    ['rel:o/r#2', { at: NOW, subIssues: [], blockedBy: [], blocking: [] }],
+    ['branch:o/r:old', { at: old, number: 1 }],
+    ['branch:o/r:new', { at: NOW, number: 2 }],
+    ['pts:2026-12-02:x', totals(3, 3, 3)],
+  ])
+  const io = fakeIo(extra(1), store)
+  const A = createEnhancer(TTL, 'a')
+  await A.flush(io)
+  expect([...store.keys()].sort()).toEqual(['branch:o/r:new', 'pts:2026-12-02:x', 'rel:o/r#2'])
+  await A.peek(io, ['o/r#5'])
+  await A.flush(io)
+  await A.clear(io)
+  expect([...store.keys()].filter(k => !k.startsWith('pts:') && k !== 'rate')).toEqual([])
+  expect((await A.snapshot(io)).stats.total).toEqual(totals(4, 4, 4))
+  // Cleared in memory too: asked again.
+  await A.branchPr(io, 'o/r', 'new')
+  expect(io.queries.filter(q => q.includes('associatedPullRequests'))).toHaveLength(1)
+})
+
+test('settle waits for the batched lookup of keys, or until told to stop', async () => {
+  const io = fakeIo(reply(1))
+  const A = createEnhancer(TTL, 'a')
+  // The flush timer stands in: the lookup lands when it runs.
+  const waiting = A.settle(io, ['o/r#4'], new Promise(() => {}))
+  await settle()
+  expect(io.queries).toHaveLength(0)
+  await A.flush(io)
+  expect((await waiting).get('o/r#4')?.title).toBe('PR 4')
+
+  // Known already: no wait. Told to stop first: what is known then.
+  expect((await A.settle(io, ['o/r#4'], new Promise(() => {}))).get('o/r#4')?.title).toBe('PR 4')
+  let stop: () => void = () => {}
+  const late = A.settle(io, ['o/r#5'], new Promise<void>(r => (stop = r)))
+  await settle()
+  stop()
+  expect((await late).get('o/r#5')).toBeUndefined()
+})
+
+test('branch: and rel: writes the lock turns away are tried again: two busy sessions keep every answer and the exact sum', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(extra(1), store, jitter(5))
+  const b = fakeIo(extra(2), store, jitter(6))
+  a.refuse = busy(7)
+  b.refuse = busy(8)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  for (let i = 0; i < 20; i++) {
+    expect(await Promise.all([A.branchPr(a, 'o/r', `a-${i}`), B.branchPr(b, 'o/r', `b-${i}`)])).toEqual([52, 52])
+    const [ma, mb] = await Promise.all([A.more(a, `o/r#${100 + i}`), B.more(b, `o/r#${200 + i}`)])
+    expect([ma?.subIssues.length, mb?.subIssues.length]).toEqual([3, 3])
+  }
+  expect(a.sleeps.length + b.sleeps.length).toBeGreaterThan(20)
+  expect([...store.keys()].filter(k => k.startsWith('branch:'))).toHaveLength(40)
+  expect([...store.keys()].filter(k => k.startsWith('rel:'))).toHaveLength(40)
+  // A: 40 queries at 1 point, B: 40 at 2; each #N/ query counts its one ref.
+  const { stats } = await createEnhancer(TTL, 'c').snapshot(fakeIo(reply(0), store))
+  expect(stats.total).toEqual(totals(40 * 1 + 40 * 2, 80, 40))
+  expect(store.has('error')).toBe(false)
+})
+
+test('a branch: or rel: write that fails keeps the answer in memory: branchPr and more still answer, and throw nothing', async () => {
+  const io = fakeIo(extra(1))
+  let isFull = true
+  io.refuse = (op, key) => (isFull && key !== 'error' ? new Error(`$.store.${op} failed: the store is over 4 MiB`) : undefined)
+  const A = createEnhancer(TTL, 'a')
+  expect(await A.branchPr(io, 'o/r', 'feat/json')).toBe(52)
+  expect((await A.more(io, 'o/r#26'))?.subIssues.map(r => r.number)).toEqual([27, 28, 29])
+  expect(io.store.has('branch:o/r:feat/json')).toBe(false)
+  expect(io.store.has('rel:o/r#26')).toBe(false)
+  expect(messageOf(io.store.get('error'))).toContain('the store is over 4 MiB')
+  // From memory: no query again.
+  expect(await A.branchPr(io, 'o/r', 'feat/json')).toBe(52)
+  expect((await A.more(io, 'o/r#26'))?.subIssues).toHaveLength(3)
+  expect(io.queries).toHaveLength(2)
+  // The points the store refused land at the next flush, once writes work again.
+  isFull = false
+  await A.flush(io)
+  expect(io.store.get(`pts:${dayOf(NOW)}:a`)).toEqual(totals(2, 2, 1))
+})

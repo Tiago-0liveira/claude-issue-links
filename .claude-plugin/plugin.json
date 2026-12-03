@@ -1,12 +1,12 @@
 {
   "name": "issue-links",
-  "version": "0.5.0",
-  "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards right on the text, and coloured badges",
+  "version": "0.6.0",
+  "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards with each issue's parent, blockers, sub-issues and linked PRs, coloured badges, and # autocomplete",
   "userConfig": {
     "enhancer": {
       "type": "boolean",
       "title": "Show issue/PR state",
-      "description": "Look up each #N with gh: links coloured by state with a GitHub icon, a hover card on each reference in Claude's replies (title, author, review, labels), coloured badges under the message, and coloured links above questions.",
+      "description": "Look up each #N with gh: links coloured by state with a GitHub icon, a hover card on each reference in Claude's replies (title, author, review, labels, and its parent, blockers, sub-issues and linked PRs), coloured badges under the message, coloured links above questions, # autocomplete in the prompt, and refs in your draft coloured by state.",
       "default": false
     },
     "badges": {
@@ -26,6 +26,37 @@
       "description": "How long a looked-up issue or PR is reused before gh is asked again.",
       "default": 5,
       "min": 1
+    },
+    "subIssueCap": {
+      "type": "number",
+      "title": "Sub-issues shown",
+      "description": "How many sub-issues a hover card lists before \"+N more\" (GitHub's own order). At most 20: past that a lookup costs more. #N/ in the prompt reaches the rest.",
+      "default": 8,
+      "min": 1
+    },
+    "showParent": {
+      "type": "boolean",
+      "title": "Stack: parent",
+      "description": "Show the parent issue on top of the hover card.",
+      "default": true
+    },
+    "showBlockers": {
+      "type": "boolean",
+      "title": "Stack: blockers",
+      "description": "Show \"blocked by\" and \"blocks\" rows on the hover card.",
+      "default": true
+    },
+    "showSubIssues": {
+      "type": "boolean",
+      "title": "Stack: sub-issues",
+      "description": "Show the sub-issues beside the hover card (or under it when the window is narrow).",
+      "default": true
+    },
+    "showLinks": {
+      "type": "boolean",
+      "title": "Stack: linked PRs",
+      "description": "Show \"closed by\" under an issue's hover card, and \"closes\" and \"contributes to\" under a PR's.",
+      "default": true
     },
     "defaultRepo": {
       "type": "string",

@@ -1,4 +1,4 @@
-import { buildQuery, CHUNK, parseResponse, type Info, type RateLimit } from './github'
+import { buildBranchQuery, buildMoreQuery, buildQuery, CAP, CHUNK, parseBranch, parseMore, parseResponse, type Info, type More, type RateLimit } from './github'
 
 // A failed lookup is retried after this long, or the cache time if shorter.
 const RETRY_MS = 60_000
@@ -16,6 +16,8 @@ const FROZEN_DAYS = 2
 // half so sessions turned away together spread out.
 const LOCKED = 'Lock file is already being held'
 const WAITS_MS = [10, 25, 50, 100]
+// The refs a session drew that `#` suggests: the most recent this many.
+const SEEN_MAX = 50
 
 export type Entry = { at: number; info: Info | null; failed?: true }
 
@@ -51,7 +53,15 @@ export type Io = {
 //   day:<date>          { [sid]: Totals }  folding: a union of frozen `pts:` keys
 //   legacy              0.4's `stats`      migration: replaced, never added to
 //   rate, error         the last seen      any session; the last one wins
+//   branch:<repo>:<br>  { at, number }     any session; a whole answer, the last one wins
+//   rel:<owner/repo#n>  { at, ...More }    any session; a whole answer, the last one wins
+// Every key holding an `at` (ref:, branch:, rel:) is pruned after 24 h and
+// emptied by `clear`; the points stay.
 const refKey = (key: string) => `ref:${key}`
+const branchKey = (repo: string, branch: string) => `branch:${repo}:${branch}`
+const relKey = (key: string) => `rel:${key}`
+const CACHED = ['ref:', 'branch:', 'rel:']
+const isCached = (key: string) => CACHED.some(p => key.startsWith(p))
 const ptsKey = (day: string, sid: string) => `pts:${day}:${sid}`
 const dayKey = (day: string) => `day:${day}`
 
@@ -152,10 +162,18 @@ function frozen(keys: readonly string[], before: string): Map<string, string[]> 
   return out
 }
 
-/** `owner/repo#n` keys, the cache and the queue of lookups, shared by every hook. */
-export function createEnhancer(ttlMs: number, sid = newSid()) {
+/** `owner/repo#n` keys, the cache and the queue of lookups, shared by every hook; `cap` sub-issues kept per issue. */
+export function createEnhancer(ttlMs: number, sid = newSid(), cap = CAP) {
   // This session's view of the store's `ref:` entries.
   let cache: Record<string, Entry> = {}
+  // This session's view of `branch:` and `rel:` values, and the asks on their way.
+  let branches = new Map<string, { at: number; number: number | null; failed?: true }>()
+  let mores = new Map<string, { at: number } & More>()
+  const asking = new Map<string, Promise<unknown>>()
+  // The refs this session drew, most recent first: per session, never stored.
+  let seen: string[] = []
+  // Called after each lookup, so `settle` hears its keys landing.
+  const waiters = new Set<() => void>()
   // This session's points today: the value of its own `pts:` key.
   let today = { day: '', totals: emptyTotals() }
   // This session's `pts:` keys the store may not hold the latest of, and
@@ -228,6 +246,7 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
       }
     } finally {
       keys.forEach(k => inFlight.delete(k))
+      for (const w of [...waiters]) w()
     }
     if (changed) io.redraw()
   }
@@ -237,7 +256,7 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
     const keys = chunk.map(n => `${repo}#${n}`)
     let answer: ReturnType<typeof parseResponse>
     try {
-      answer = parseResponse((await io.gh(buildQuery(repo, chunk))).stdout, chunk)
+      answer = parseResponse((await io.gh(buildQuery(repo, chunk, cap))).stdout, chunk, repo)
     } catch (err) {
       await failed(io, keys, err instanceof Error ? err.message : String(err))
       return
@@ -267,6 +286,112 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
       let sent = { ...t }
       if ((await persist(io, key, () => io.save(key, (sent = { ...t })))) && sameTotals(sent, t)) owed.delete(key)
     }
+  }
+
+  /** One ask per name at a time: callers meanwhile share it. */
+  function once<T>(name: string, run: () => Promise<T>): Promise<T> {
+    const held = asking.get(name)
+    if (held) return held as Promise<T>
+    const p = run().finally(() => asking.delete(name))
+    asking.set(name, p)
+    return p
+  }
+
+  /**
+   * The number of `branch`'s open PR in `repo`, null for none, undefined when
+   * it could not be asked: from memory, else another session's answer in the
+   * store, else one query (retried after RETRY_MS when it fails).
+   */
+  async function branchPr(io: Io, repo: string, branch: string): Promise<number | null | undefined> {
+    const key = branchKey(repo, branch)
+    const now = await io.now()
+    const held = branches.get(key)
+    if (held && now - held.at < (held.failed ? Math.min(RETRY_MS, ttlMs) : ttlMs)) return held.failed ? undefined : held.number
+    const stored = await io.load(key)
+    if (isObject(stored) && typeof stored.at === 'number' && (typeof stored.number === 'number' || stored.number === null) && now - stored.at < ttlMs) {
+      branches.set(key, { at: stored.at, number: stored.number })
+      return stored.number
+    }
+    return once(key, async () => {
+      try {
+        const { number, rate } = parseBranch((await io.gh(buildBranchQuery(repo, branch))).stdout)
+        const at = await io.now()
+        branches.set(key, { at, number })
+        await count(io, at, rate, 0)
+        await save(io, key, { at, number })
+        if (rate) await save(io, 'rate', { ...rate, at })
+        return number
+      } catch (err) {
+        const at = await io.now()
+        branches.set(key, { at, number: null, failed: true })
+        await save(io, 'error', { at, message: err instanceof Error ? err.message : String(err) })
+        return undefined
+      }
+    })
+  }
+
+  /**
+   * An issue's sub-issues and blockers past the cap (`#N/`): 50 and 20 each,
+   * from memory, the store, or one query for it alone.
+   */
+  async function more(io: Io, ref: string): Promise<More | undefined> {
+    const key = relKey(ref)
+    const now = await io.now()
+    const held = mores.get(key)
+    if (held && now - held.at < ttlMs) return held
+    const stored = await io.load(key)
+    if (isObject(stored) && typeof stored.at === 'number' && Array.isArray(stored.subIssues) && now - stored.at < ttlMs) {
+      const e = stored as { at: number } & More
+      mores.set(key, e)
+      return e
+    }
+    const [repo = '', n = ''] = ref.split('#')
+    return once(key, async () => {
+      try {
+        const answer = parseMore((await io.gh(buildMoreQuery(repo, Number(n)))).stdout)
+        const at = await io.now()
+        await count(io, at, answer.rate, 1)
+        if (answer.rate) await save(io, 'rate', { ...answer.rate, at })
+        if (!answer.more) return undefined
+        const e = { at, ...answer.more }
+        mores.set(key, e)
+        await save(io, key, e)
+        return answer.more
+      } catch (err) {
+        await save(io, 'error', { at: await io.now(), message: err instanceof Error ? err.message : String(err) })
+        return undefined
+      }
+    })
+  }
+
+  /** Records the refs this session drew, in their order, ahead of those drawn before. */
+  function saw(keys: readonly string[]) {
+    const now = [...new Set(keys)]
+    seen = [...now, ...seen.filter(k => !now.includes(k))].slice(0, SEEN_MAX)
+  }
+
+  /** The refs this session drew, most recent first. */
+  const recent = (): string[] => [...seen]
+
+  /**
+   * What is known of `keys` once their lookup has landed (they join the next
+   * batched one), or once `until` settles, whichever comes first.
+   */
+  async function settle(io: Io, keys: readonly string[], until: Promise<unknown>) {
+    await peek(io, keys)
+    let check = () => {}
+    const landed = new Promise<void>(resolve => {
+      check = () => {
+        if (keys.some(k => queued.has(k) || inFlight.has(k))) return
+        waiters.delete(check)
+        resolve()
+      }
+      waiters.add(check)
+      check()
+    })
+    await Promise.race([landed, until])
+    waiters.delete(check)
+    return peek(io, keys)
   }
 
   /** Marks a failed lookup, so it is retried after RETRY_MS, unless another session holds a good answer. */
@@ -303,17 +428,19 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
     }
     // A race can delete an entry another session just wrote: one extra lookup.
     for (const key of keys) {
-      if (!key.startsWith('ref:')) continue
+      if (!isCached(key)) continue
       const e = entryOf(await io.load(key))
       if (!e || now - e.at > KEEP_MS) await remove(io, key)
     }
     for (const [key, e] of Object.entries(cache)) if (now - e.at > KEEP_MS) delete cache[key]
   }
 
-  /** Empties the cache, every session's: each `ref:` key and nothing else. */
+  /** Empties the cache, every session's: each `ref:`, `branch:` and `rel:` key, and nothing else. */
   async function clear(io: Io) {
-    for (const key of await io.keys()) if (key.startsWith('ref:')) await remove(io, key)
+    for (const key of await io.keys()) if (isCached(key)) await remove(io, key)
     cache = {}
+    branches = new Map()
+    mores = new Map()
     io.redraw()
   }
 
@@ -366,7 +493,7 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
     return { stats, now, cached, fresh }
   }
 
-  return { peek, flush, clear, snapshot, migrate }
+  return { peek, flush, clear, snapshot, migrate, saw, recent, settle, branchPr, more }
 }
 
 export type Enhancer = ReturnType<typeof createEnhancer>
