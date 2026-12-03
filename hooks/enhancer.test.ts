@@ -1,24 +1,56 @@
 import { expect, test } from 'claude-code/testing'
-import { createEnhancer, dayOf, type Io } from './enhancer'
+import { createEnhancer, dayOf, tally, type Io } from './enhancer'
 
 const NOW = Date.parse('2026-12-02T10:00:00')
+const DAY = 86_400_000
+const TTL = 5 * 60_000
 
-function fakeIo(answer: (query: string) => string | Error) {
-  const store = new Map<string, unknown>()
+const copy = (v: unknown) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)))
+
+/**
+ * One session's reach: its own clock, gh and counters, over a store map that
+ * other sessions may share, as every session shares the store file. `wait`
+ * runs inside each store call, so sessions' calls can be interleaved.
+ */
+function fakeIo(
+  answer: (query: string) => string | Error | Promise<string | Error>,
+  store = new Map<string, unknown>(),
+  wait: () => Promise<void> = async () => {},
+) {
   const io = {
     time: NOW,
     queries: [] as string[],
     redraws: 0,
+    calls: 0,
     store,
     now: async () => io.time,
     gh: async (query: string) => {
       io.queries.push(query)
-      const a = answer(query)
+      const a = await answer(query)
       if (a instanceof Error) throw a
       return { exitCode: 0, stdout: a, stderr: '' }
     },
-    load: async (k: string) => store.get(k),
-    save: async (k: string, v: unknown) => void store.set(k, JSON.parse(JSON.stringify(v))),
+    load: async (k: string) => {
+      io.calls++
+      await wait()
+      return copy(store.get(k))
+    },
+    save: async (k: string, v: unknown) => {
+      io.calls++
+      const c = copy(v)
+      await wait()
+      store.set(k, c)
+    },
+    remove: async (k: string) => {
+      io.calls++
+      await wait()
+      store.delete(k)
+    },
+    keys: async () => {
+      io.calls++
+      await wait()
+      return [...store.keys()]
+    },
     redraw: () => void io.redraws++,
   }
   return io satisfies Io
@@ -37,9 +69,54 @@ const reply = (cost: number) => (query: string) =>
     },
   })
 
+/** Lets every pending promise chain run on until it waits on something outside. */
+const settle = async () => {
+  for (let i = 0; i < 50; i++) await null
+}
+
+/** Numbers in [0, 1) from a seed, the same each run (MINSTD: exact in doubles). */
+const random = (seed: number) => {
+  let s = seed
+  return () => (s = (s * 48271) % 2147483647) / 2147483647
+}
+
+/** A store wait that yields a varying number of turns, so two sessions' calls interleave. */
+const jitter = (seed: number) => {
+  const next = random(seed)
+  return async () => {
+    for (let i = Math.floor(next() * 4); i > 0; i--) await null
+  }
+}
+
+/**
+ * Runs sessions' store calls one at a time, step by step: each session waits
+ * at every call until `pick` chooses it among those waiting.
+ */
+function lockstep(pick: (waiting: number) => number) {
+  const waiting: (() => void)[] = []
+  const wait = () => new Promise<void>(go => void waiting.push(go))
+  async function run(...sessions: Promise<unknown>[]) {
+    let done = 0
+    const all = Promise.all(sessions.map(s => s.finally(() => void done++)))
+    for (let steps = 0; done < sessions.length; steps++) {
+      if (steps > 10_000) throw new Error('lockstep: stuck')
+      // Every session still running reaches its next store call first.
+      for (let i = 0; i < 50 && waiting.length < sessions.length - done; i++) await null
+      if (waiting.length > 0) waiting.splice(pick(waiting.length), 1)[0]?.()
+      await null
+    }
+    await all
+  }
+  return { wait, run }
+}
+
+const totals = (points: number, queries: number, refs: number) => ({ points, queries, refs })
+
+// --- One session, as in 0.4 ---
+
 test('one query for every queued number; cached until the cache time passes', async () => {
   const io = fakeIo(reply(1))
-  const enh = createEnhancer(5 * 60_000)
+  const enh = createEnhancer(TTL, 'a')
 
   expect((await enh.peek(io, ['o/r#1', 'o/r#2'])).get('o/r#1')).toBeUndefined()
   await enh.peek(io, ['o/r#2', 'o/r#3'])
@@ -61,15 +138,15 @@ test('one query for every queued number; cached until the cache time passes', as
 
 test('points are counted per day and in all; the cache survives a new enhancer', async () => {
   const io = fakeIo(reply(2))
-  const enh = createEnhancer(60_000)
+  const enh = createEnhancer(60_000, 'a')
   await enh.peek(io, ['o/r#1', 'a/b#9'])
   await enh.flush(io)
   const { stats } = await enh.snapshot(io)
-  expect(stats.total).toEqual({ points: 4, queries: 2, refs: 2 })
-  expect(stats.days[dayOf(NOW)]).toEqual({ points: 4, queries: 2, refs: 2 })
+  expect(stats.total).toEqual(totals(4, 2, 2))
+  expect(stats.days[dayOf(NOW)]).toEqual(totals(4, 2, 2))
   expect(stats.rate?.remaining).toBe(4000)
 
-  const again = createEnhancer(60_000)
+  const again = createEnhancer(60_000, 'b')
   expect((await again.peek(io, ['a/b#9'])).get('a/b#9')?.title).toBe('PR 9')
   await again.flush(io)
   expect(io.queries).toHaveLength(2)
@@ -78,10 +155,11 @@ test('points are counted per day and in all; the cache survives a new enhancer',
 test('a failed lookup is kept as failed, reported, and retried after a minute', async () => {
   let fail = true
   const io = fakeIo(q => (fail ? new Error('gh: not logged in') : reply(1)(q)))
-  const enh = createEnhancer(10 * 60_000)
+  const enh = createEnhancer(10 * 60_000, 'a')
   await enh.peek(io, ['o/r#1'])
   await enh.flush(io)
   expect((await enh.snapshot(io)).stats.lastError?.message).toBe('gh: not logged in')
+  expect(io.store.get('ref:o/r#1')).toMatchObject({ failed: true })
 
   await enh.peek(io, ['o/r#1'])
   await enh.flush(io)
@@ -93,4 +171,275 @@ test('a failed lookup is kept as failed, reported, and retried after a minute', 
   await enh.flush(io)
   expect(io.queries).toHaveLength(2)
   expect((await enh.peek(io, ['o/r#1'])).get('o/r#1')?.title).toBe('PR 1')
+})
+
+// --- 1. No paying twice ---
+
+test('1: a ref one session looked up is drawn in another with no gh call', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(1), store)
+  const b = fakeIo(reply(1), store)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  await A.peek(a, ['o/r#1'])
+  await A.flush(a)
+
+  b.time += 4 * 60_000
+  expect((await B.peek(b, ['o/r#1'])).get('o/r#1')?.title).toBe('PR 1')
+  await B.flush(b)
+  expect(b.queries).toHaveLength(0)
+  expect(a.queries).toHaveLength(1)
+
+  // Past the cache time, B asks again.
+  b.time += 2 * 60_000
+  await B.peek(b, ['o/r#1'])
+  await B.flush(b)
+  expect(b.queries).toHaveLength(1)
+})
+
+test('1: two sessions that queued one ref ask once: the later flush reads the answer first', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(1), store)
+  const b = fakeIo(reply(1), store)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  await A.peek(a, ['o/r#1', 'o/r#2'])
+  await B.peek(b, ['o/r#2', 'o/r#3'])
+  await A.flush(a)
+  await B.flush(b)
+  expect(a.queries).toHaveLength(1)
+  // B asks for #3 alone: #2 came from A's answer.
+  expect(b.queries).toHaveLength(1)
+  expect(b.queries[0]).toContain('n3:')
+  expect(b.queries[0]).not.toContain('n2:')
+  expect((await B.peek(b, ['o/r#2'])).get('o/r#2')?.title).toBe('PR 2')
+  expect(b.redraws).toBe(1)
+})
+
+// --- 2. No lost points ---
+
+test('2: two sessions finishing lookups at the same time leave exactly the sum', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(2), store, jitter(1))
+  const b = fakeIo(reply(3), store, jitter(2))
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  for (let i = 0; i < 30; i++) {
+    await Promise.all([A.peek(a, [`o/r#${i}`]), B.peek(b, [`x/y#${i}`])])
+    await Promise.all([A.flush(a), B.flush(b)])
+  }
+  expect(a.queries).toHaveLength(30)
+  expect(b.queries).toHaveLength(30)
+  const { stats } = await createEnhancer(TTL, 'c').snapshot(fakeIo(reply(0), store))
+  expect(stats.total).toEqual(totals(30 * 2 + 30 * 3, 60, 60))
+  expect(stats.days[dayOf(NOW)]).toEqual(totals(150, 60, 60))
+})
+
+// --- 3. No lost cache entries ---
+
+test("3: a session's lookups and tidying keep the entries another session wrote", async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(1), store)
+  const b = fakeIo(reply(1), store)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  await A.peek(a, ['o/r#1', 'o/r#2'])
+  await A.flush(a)
+  await B.peek(b, ['o/r#3'])
+  await B.flush(b)
+  await A.peek(a, ['o/r#4'])
+  await A.flush(a)
+  expect([...store.keys()].filter(k => k.startsWith('ref:')).sort()).toEqual(['ref:o/r#1', 'ref:o/r#2', 'ref:o/r#3', 'ref:o/r#4'])
+})
+
+test('3: a failed lookup never replaces a fresh good entry another session wrote', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(1), store)
+  let fail: (e: Error) => void = () => {}
+  const b = fakeIo(() => new Promise<Error>(r => (fail = r)), store)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  await A.peek(a, ['o/r#1'])
+  await B.peek(b, ['o/r#1'])
+
+  // B has asked GitHub when A's answer lands; then B's lookup fails.
+  const flushing = B.flush(b)
+  await settle()
+  expect(b.queries).toHaveLength(1)
+  await A.flush(a)
+  fail(new Error('gh: timed out'))
+  await flushing
+
+  expect(store.get('ref:o/r#1')).toEqual({ at: NOW, info: expect.objectContaining({ title: 'PR 1' }) })
+  expect((await B.peek(b, ['o/r#1'])).get('o/r#1')?.title).toBe('PR 1')
+  expect((await B.snapshot(b)).stats.lastError?.message).toBe('gh: timed out')
+})
+
+test('3: pruning removes only entries older than 24 h, at most once an hour', async () => {
+  const entry = (at: number) => ({ at, info: null })
+  const store = new Map<string, unknown>([
+    ['ref:o/r#1', entry(NOW - 25 * 60 * 60_000)],
+    ['ref:o/r#2', entry(NOW - 22 * 60 * 60_000)],
+  ])
+  const b = fakeIo(reply(1), store)
+  const B = createEnhancer(TTL, 'b')
+  await B.flush(b)
+  expect(store.has('ref:o/r#1')).toBe(false)
+  expect(store.has('ref:o/r#2')).toBe(true)
+
+  store.set('ref:o/r#3', entry(NOW - 30 * 60 * 60_000))
+  b.time += 30 * 60_000
+  await B.flush(b)
+  expect(store.has('ref:o/r#3')).toBe(true)
+  b.time += 31 * 60_000
+  await B.flush(b)
+  expect(store.has('ref:o/r#3')).toBe(false)
+  expect(store.has('ref:o/r#2')).toBe(true)
+})
+
+// --- 4. Migration keeps totals ---
+
+const OLD_STATS = {
+  total: totals(12, 10, 40),
+  days: { '2026-12-01': totals(9, 7, 31), '2026-12-02': totals(3, 3, 9) },
+  rate: { cost: 1, remaining: 4100, limit: 5000, resetAt: '2026-12-02T10:30:00Z', at: NOW - 60_000 },
+}
+const info = (title: string) => ({ kind: 'pr', state: 'open', title, author: 'u', labels: [] })
+
+test('4: a 0.4 store migrates with the same totals; migrating again after 0.4 writes stats counts nothing twice', async () => {
+  const store = new Map<string, unknown>([
+    ['cache', { 'o/r#1': { at: NOW - 60_000, info: info('one') }, 'o/r#2': { at: NOW - 120_000, info: info('old two') } }],
+    ['stats', OLD_STATS],
+    ['ref:o/r#2', { at: NOW - 30_000, info: info('new two') }],
+  ])
+  const a = fakeIo(reply(2), store)
+  const A = createEnhancer(TTL, 'a')
+  await A.migrate(a)
+
+  expect(store.has('stats')).toBe(false)
+  expect(store.has('cache')).toBe(false)
+  expect(store.get('legacy')).toEqual(OLD_STATS)
+  expect(store.get('ref:o/r#1')).toEqual({ at: NOW - 60_000, info: info('one') })
+  expect(store.get('ref:o/r#2')).toEqual({ at: NOW - 30_000, info: info('new two') })
+  let { stats } = await A.snapshot(a)
+  expect(stats.total).toEqual(OLD_STATS.total)
+  expect(stats.days).toEqual(OLD_STATS.days)
+  expect(stats.rate?.remaining).toBe(4100)
+
+  // This session counts on; a 0.4 session still running writes its whole view back.
+  await A.peek(a, ['o/r#9'])
+  await A.flush(a)
+  store.set('stats', { ...OLD_STATS, total: totals(15, 11, 41), days: { ...OLD_STATS.days, '2026-12-02': totals(6, 4, 10) } })
+  store.set('cache', { 'o/r#5': { at: NOW, info: info('five') } })
+  await createEnhancer(TTL, 'b').migrate(a)
+  ;({ stats } = await A.snapshot(a))
+  expect(stats.total).toEqual(totals(15 + 2, 11 + 1, 41 + 1))
+  expect(stats.days['2026-12-02']).toEqual(totals(6 + 2, 4 + 1, 10 + 1))
+  expect(stats.days['2026-12-01']).toEqual(totals(9, 7, 31))
+  expect(store.get('ref:o/r#5')).toEqual({ at: NOW, info: info('five') })
+
+  await createEnhancer(TTL, 'c').migrate(a)
+  expect((await A.snapshot(a)).stats.total).toEqual(totals(17, 12, 42))
+})
+
+// --- 5. Folding keeps totals ---
+
+test('5: folding keeps the all-time total, also when two sessions fold the same days interleaved step by step', async () => {
+  const at = NOW + 3 * DAY // 2026-12-05: days before 12-03 are frozen
+  const seed: [string, unknown][] = [
+    ['legacy', { total: totals(100, 50, 200), days: { '2026-12-01': totals(4, 2, 8) } }],
+    ['day:2026-12-01', { z: totals(7, 7, 7) }],
+    ['pts:2026-12-01:a', totals(5, 2, 10)],
+    ['pts:2026-12-01:b', totals(3, 1, 4)],
+    ['pts:2026-12-02:c', totals(2, 1, 1)],
+    ['pts:2026-12-03:d', totals(1, 1, 1)],
+    ['pts:2026-12-05:e', totals(1, 1, 1)],
+  ]
+  const whole = totals(100 + 7 + 5 + 3 + 2 + 1 + 1, 50 + 7 + 2 + 1 + 1 + 1 + 1, 200 + 7 + 10 + 4 + 1 + 1 + 1)
+  const check = async (store: Map<string, unknown>) => {
+    const io = fakeIo(reply(0), store)
+    io.time = at
+    const { stats } = await createEnhancer(TTL, 'x').snapshot(io)
+    expect(stats.total).toEqual(whole)
+    expect(stats.days['2026-12-01']).toEqual(totals(4 + 7 + 5 + 3, 2 + 7 + 2 + 1, 8 + 7 + 10 + 4))
+    expect(stats.days['2026-12-02']).toEqual(totals(2, 1, 1))
+  }
+  await check(new Map(seed))
+
+  // Session A always first, B always first, alternating, then pseudo-random orders.
+  const orders: ((n: number) => number)[] = [() => 0, n => n - 1]
+  for (let seedNo = 1; seedNo <= 60; seedNo++) {
+    const next = random(seedNo)
+    orders.push(n => Math.floor(next() * n))
+  }
+  for (const pick of orders) {
+    const store = new Map(seed)
+    const steps = lockstep(pick)
+    const a = fakeIo(reply(0), store, steps.wait)
+    const b = fakeIo(reply(0), store, steps.wait)
+    a.time = b.time = at
+    await steps.run(createEnhancer(TTL, 'A').flush(a), createEnhancer(TTL, 'B').flush(b))
+
+    await check(store)
+    expect([...store.keys()].filter(k => k.startsWith('pts:')).sort()).toEqual(['pts:2026-12-03:d', 'pts:2026-12-05:e'])
+    expect(store.get('day:2026-12-01')).toEqual({ z: totals(7, 7, 7), a: totals(5, 2, 10), b: totals(3, 1, 4) })
+    expect(store.get('day:2026-12-02')).toEqual({ c: totals(2, 1, 1) })
+  }
+})
+
+test('a session is counted once when it is in both a pts: key and its day: map', () => {
+  const t = tally({
+    'pts:2026-12-01:a': totals(5, 2, 10),
+    'day:2026-12-01': { a: totals(5, 2, 10), b: totals(1, 1, 1) },
+    legacy: { total: totals(3, 3, 3), days: {} },
+  })
+  expect(t.total).toEqual(totals(9, 6, 14))
+  expect(t.days['2026-12-01']).toEqual(totals(6, 3, 11))
+})
+
+// --- 6. clear ---
+
+test('6: clear empties the cache for every session and keeps the points', async () => {
+  const store = new Map<string, unknown>([['legacy', { total: totals(10, 10, 10), days: {} }]])
+  const a = fakeIo(reply(1), store)
+  const b = fakeIo(reply(2), store)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  await A.peek(a, ['o/r#1'])
+  await A.flush(a)
+  await B.peek(b, ['o/r#2'])
+  await B.flush(b)
+  const before = (await A.snapshot(a)).stats.total
+  expect(before).toEqual(totals(13, 12, 12))
+
+  await A.clear(a)
+  expect([...store.keys()].filter(k => k.startsWith('ref:'))).toEqual([])
+  const after = await A.snapshot(a)
+  expect(after.stats.total).toEqual(before)
+  expect(after.cached).toBe(0)
+  expect(a.redraws).toBe(2)
+
+  expect((await A.peek(a, ['o/r#1'])).get('o/r#1')).toBeUndefined()
+  await A.flush(a)
+  expect(a.queries).toHaveLength(2)
+})
+
+// --- 7. Drawing stays fast ---
+
+test('7: a session whose refs are all fresh in memory makes no store calls while drawing', async () => {
+  const io = fakeIo(reply(1))
+  const A = createEnhancer(TTL, 'a')
+  await A.peek(io, ['o/r#1', 'o/r#2'])
+  await A.flush(io)
+
+  io.calls = 0
+  for (let i = 0; i < 5; i++) expect((await A.peek(io, ['o/r#1', 'o/r#2'])).get('o/r#2')?.title).toBe('PR 2')
+  expect(io.calls).toBe(0)
+
+  // Stale in memory: one read each, then none while its lookup is queued.
+  io.time += TTL
+  await A.peek(io, ['o/r#1', 'o/r#2'])
+  expect(io.calls).toBe(2)
+  await A.peek(io, ['o/r#1', 'o/r#2'])
+  expect(io.calls).toBe(2)
 })

@@ -55,8 +55,8 @@ Answer `y` to add the marketplace and pick the user scope. Links work right away
 
 | Command | What it does |
 |---|---|
-| `/issue-links` | Repo in use, GraphQL points spent today, over 7 days and in all, cache size, remaining points |
-| `/issue-links clear` | Empties the cache |
+| `/issue-links` | Repo in use, GraphQL points spent today, over 7 days and in all (every session's, added up), cache size, remaining points |
+| `/issue-links clear` | Empties the cache, which every session shares; the points stay |
 
 ## Requirements
 

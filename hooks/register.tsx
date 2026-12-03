@@ -17,6 +17,8 @@ export const ioOf = ($: EngineInterface): Io => ({
   gh: query => $.process.run(['gh', 'api', 'graphql', '-f', `query=${query}`], { timeoutMs: 20_000 }),
   load: key => $.store.get(key),
   save: (key, value) => $.store.set(key, value),
+  remove: key => $.store.delete(key),
+  keys: () => $.store.keys(),
   redraw: () => $.ui.invalidate('ui.render'),
 })
 
@@ -385,6 +387,10 @@ export const register: Register = (on, options) => {
       description: 'GitHub points the issue-links mod spent, and its cache ("clear" empties it)',
       argumentHint: '[clear]',
     })
+    // A 0.4 store moves to the shared layout. It runs at every start, as a 0.4
+    // session still open writes its `stats` and `cache` again; one that fails
+    // (the store busy) is retried at the next start and must not stop this one.
+    await enhancer.migrate(ioOf($)).catch(() => {})
     repo = (await detectRepo($)) ?? fallback
     if (isEnhanced) $.clock.every(FLUSH_MS, () => void enhancer.flush(ioOf($)))
 

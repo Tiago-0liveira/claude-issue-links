@@ -11,12 +11,14 @@ const CACHE = {
     info: { kind: 'issue', state: 'completed', title: 'Search returns stale results', author: 'hubot', labels: [], comments: 1, assignees: [] },
   },
 }
-const ON = { options: { enhancer: true, defaultRepo: 'acme/app' } }
+// The cache as the store keeps it: one `ref:` key per reference.
+const REFS = Object.fromEntries(Object.entries(CACHE).map(([key, entry]) => [`ref:${key}`, entry]))
+const ON ={ options: { enhancer: true, defaultRepo: 'acme/app' } }
 
 for (const surface of ['terminal', 'desktop'] as const) {
   test(`${surface}: a known ref gets its emoji in the text and a badge with a hover card`, ON, async ($, on) => {
     mock.clock(on, { now: NOW })
-    mock.store(on, { cache: CACHE })
+    mock.store(on, REFS)
     const ui = await $.ui.mount({
       plugin: 'issue-links',
       surface,
@@ -49,7 +51,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
   test(`${surface}: with the enhancer off nothing is looked up or added`, { options: { defaultRepo: 'acme/app' } }, async ($, on) => {
     mock.clock(on, { now: NOW })
-    mock.store(on, { cache: CACHE })
+    mock.store(on, REFS)
     const ui = await $.ui.mount({
       plugin: 'issue-links',
       surface,
@@ -62,7 +64,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
   test(`${surface}: links above a question are coloured by state`, ON, async ($, on) => {
     mock.clock(on, { now: NOW })
-    mock.store(on, { cache: CACHE })
+    mock.store(on, REFS)
     const ui = await $.ui.mount({
       plugin: 'issue-links',
       surface,
@@ -76,27 +78,48 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
-test('/issue-links reports the points this mod spent', ON, async ($, on) => {
+const issueLinks = async ($: Parameters<TestBody>[0], args: string) =>
+  JSON.stringify(await $.command.run({ command: 'issue-links', args } as never))
+
+test("/issue-links adds up every session's points: pts:, day: and legacy, a session in two of them once", ON, async ($, on) => {
   mock.clock(on, { now: NOW })
   mock.store(on, {
-    stats: {
+    legacy: {
       total: { points: 12, queries: 10, refs: 40 },
       days: { '2026-12-02': { points: 3, queries: 3, refs: 9 } },
-      rate: { cost: 1, remaining: 4100, limit: 5000, resetAt: '2026-12-02T10:30:00Z', at: NOW },
+      rate: { cost: 1, remaining: 3900, limit: 5000, resetAt: '2026-12-02T10:30:00Z', at: NOW - 3_600_000 },
     },
+    'day:2026-11-20': { s1: { points: 5, queries: 5, refs: 20 }, s2: { points: 1, queries: 1, refs: 2 } },
+    // s1 caught mid-fold: still in its pts: key as well as in the day: map.
+    'pts:2026-11-20:s1': { points: 5, queries: 5, refs: 20 },
+    'pts:2026-12-02:s3': { points: 2, queries: 2, refs: 3 },
+    'pts:2026-12-02:s4': { points: 4, queries: 1, refs: 50 },
+    rate: { cost: 1, remaining: 4100, limit: 5000, resetAt: '2026-12-02T10:30:00Z', at: NOW },
+    ...REFS,
   })
-  const out = await $.command.run({ command: 'issue-links', args: '' } as never)
-  const text = JSON.stringify(out)
+  const text = await issueLinks($, '')
   expect(text).toContain('Enhancer on, cache 5 min')
   expect(text).not.toContain('issue-links:')
-  expect(text).toMatch(/today +3 pts +3 queries +9 refs/)
-  expect(text).toMatch(/all time +12 pts/)
+  expect(text).toMatch(/today +9 pts +6 queries +62 refs/)
+  expect(text).toMatch(/7 days +9 pts/)
+  expect(text).toMatch(/all time +24 pts +19 queries +115 refs/)
   expect(text).toContain('4100/5000 left')
+  expect(text).toContain('Cache: 2 refs stored, 2 fresh')
+})
+
+test('/issue-links clear empties the cache and keeps the points', ON, async ($, on) => {
+  mock.clock(on, { now: NOW })
+  mock.store(on, { ...REFS, 'pts:2026-12-02:s3': { points: 2, queries: 2, refs: 3 } })
+  expect(await issueLinks($, '')).toContain('Cache: 2 refs stored, 2 fresh')
+  expect(await issueLinks($, 'clear')).toContain('Cache cleared.')
+  const after = await issueLinks($, '')
+  expect(after).toContain('Cache: 0 refs stored, 0 fresh')
+  expect(after).toMatch(/all time +2 pts +2 queries +3 refs/)
 })
 
 test('terminal: a plain click on a link in an unusual block opens its card under it, a second closes it', ON, async ($, on) => {
   mock.clock(on, { now: NOW })
-  mock.store(on, { cache: CACHE })
+  mock.store(on, REFS)
   const ui = await $.ui.mount({
     plugin: 'issue-links',
     surface: 'terminal',
@@ -141,7 +164,7 @@ const drawnAs = async ($: Body[0], component: 'AssistantMessage' | 'UserMessage'
 
 const ready = (on: Body[1]) => {
   mock.clock(on, { now: NOW })
-  mock.store(on, { cache: CACHE })
+  mock.store(on, REFS)
 }
 
 test('badges "off": no row under replies or your own messages', { options: { ...ON.options, badges: 'off' } }, async ($, on) => {
