@@ -19,6 +19,7 @@ export const ioOf = ($: EngineInterface): Io => ({
   save: (key, value) => $.store.set(key, value),
   remove: key => $.store.delete(key),
   keys: () => $.store.keys(),
+  sleep: ms => $.clock.sleep(ms),
   redraw: () => $.ui.invalidate('ui.render'),
 })
 

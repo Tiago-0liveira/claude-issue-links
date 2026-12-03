@@ -10,6 +10,12 @@ const DAY_MS = 24 * 60 * 60_000
 // A day's `pts:` keys are folded once they are this many days old: a session
 // writes only today's key, and the margin covers a query that ends past midnight.
 const FROZEN_DAYS = 2
+// `$.store` rejects a write with this, writing nothing, when the store's lock
+// stays held by another session (Claude Code 2.1.335, sessions writing at
+// once). The write is tried again after each of these waits, jittered down to
+// half so sessions turned away together spread out.
+const LOCKED = 'Lock file is already being held'
+const WAITS_MS = [10, 25, 50, 100]
 
 export type Entry = { at: number; info: Info | null; failed?: true }
 
@@ -31,6 +37,8 @@ export type Io = {
   save: (key: string, value: unknown) => Promise<void>
   remove: (key: string) => Promise<void>
   keys: () => Promise<string[]>
+  /** Waits between tries of a store write the lock turned away. */
+  sleep: (ms: number) => Promise<void>
   redraw: () => void
 }
 
@@ -59,6 +67,8 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'obj
 
 const isTotals = (v: unknown): v is Totals =>
   isObject(v) && typeof v.points === 'number' && typeof v.queries === 'number' && typeof v.refs === 'number'
+
+const sameTotals = (a: Totals, b: Totals) => a.points === b.points && a.queries === b.queries && a.refs === b.refs
 
 /** A stored cache entry, or undefined for anything else. Its `info` is passed on as stored. */
 const entryOf = (v: unknown): Entry | undefined => (isObject(v) && typeof v.at === 'number' ? (v as Entry) : undefined)
@@ -108,6 +118,30 @@ export function tally(values: Readonly<Record<string, unknown>>): { total: Total
   return { total, days }
 }
 
+/**
+ * A store write, tried again while the lock turns it away; whether it landed.
+ * It never throws: a write that fails leaves its value in memory only, and is
+ * recorded under `error` when that write lands.
+ */
+async function persist(io: Io, key: string, write: () => Promise<void>): Promise<boolean> {
+  let message = ''
+  for (let i = 0; i <= WAITS_MS.length; i++) {
+    try {
+      if (i > 0) await io.sleep((WAITS_MS[i - 1] ?? 0) * (0.5 + Math.random() / 2))
+      await write()
+      return true
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err)
+      if (!message.includes(LOCKED)) break
+    }
+  }
+  if (key !== 'error') await persist(io, 'error', async () => io.save('error', { at: await io.now(), message: `${message} (${key})` }))
+  return false
+}
+
+const save = (io: Io, key: string, value: unknown) => persist(io, key, () => io.save(key, value))
+const remove = (io: Io, key: string) => persist(io, key, () => io.remove(key))
+
 /** The frozen `pts:` keys (dated before `before`), by day. */
 function frozen(keys: readonly string[], before: string): Map<string, string[]> {
   const out = new Map<string, string[]>()
@@ -124,6 +158,9 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
   let cache: Record<string, Entry> = {}
   // This session's points today: the value of its own `pts:` key.
   let today = { day: '', totals: emptyTotals() }
+  // This session's `pts:` keys the store may not hold the latest of, and
+  // their totals in memory: written again at each flush until one lands.
+  const owed = new Map<string, Totals>()
   let tidiedAt = -Infinity
   const queued = new Set<string>()
   const inFlight = new Set<string>()
@@ -157,8 +194,9 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
     return out
   }
 
-  /** Runs every queued lookup, then folds and prunes the store when an hour has passed. */
+  /** Writes the points a write failed to store, runs every queued lookup, then folds and prunes the store when an hour has passed. */
   async function flush(io: Io): Promise<void> {
+    if (owed.size > 0) await pay(io)
     if (queued.size > 0) await lookUp(io)
     const now = await io.now()
     if (now - tidiedAt < TIDY_MS) return
@@ -205,14 +243,30 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
       return
     }
     const now = await io.now()
+    for (const n of chunk) cache[`${repo}#${n}`] = { at: now, info: answer.infos.get(n) ?? null }
+    await count(io, now, answer.rate, chunk.length)
+    for (const key of keys) await save(io, refKey(key), cache[key])
+    if (answer.rate) await save(io, 'rate', { ...answer.rate, at: now })
+  }
+
+  /** Adds a query to this session's points today, and writes its `pts:` key: the only writer. */
+  async function count(io: Io, now: number, rate: RateLimit | undefined, refs: number) {
     const day = dayOf(now)
     if (today.day !== day) today = { day, totals: emptyTotals() }
-    addTo(today.totals, { points: answer.rate?.cost ?? 1, queries: 1, refs: chunk.length })
-    for (const n of chunk) cache[`${repo}#${n}`] = { at: now, info: answer.infos.get(n) ?? null }
+    addTo(today.totals, { points: rate?.cost ?? 1, queries: 1, refs })
+    owed.set(ptsKey(day, sid), today.totals)
+    await pay(io)
+  }
 
-    await io.save(ptsKey(day, sid), { ...today.totals })
-    for (const key of keys) await io.save(refKey(key), cache[key])
-    if (answer.rate) await io.save('rate', { ...answer.rate, at: now })
+  /**
+   * Writes the owed `pts:` keys, each try with its totals in memory then. A key
+   * stays owed when its write fails, or when its totals grew meanwhile.
+   */
+  async function pay(io: Io) {
+    for (const [key, t] of owed) {
+      let sent = { ...t }
+      if ((await persist(io, key, () => io.save(key, (sent = { ...t })))) && sameTotals(sent, t)) owed.delete(key)
+    }
   }
 
   /** Marks a failed lookup, so it is retried after RETRY_MS, unless another session holds a good answer. */
@@ -225,9 +279,9 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
       // A failure never hides a good answer that is still fresh.
       if (held && !held.failed && isFresh(held, now)) continue
       cache[key] = { at: now, info: cache[key]?.info ?? null, failed: true }
-      await io.save(refKey(key), cache[key])
+      await save(io, refKey(key), cache[key])
     }
-    await io.save('error', { at: now, message })
+    await save(io, 'error', { at: now, message })
   }
 
   /** Folds the frozen `pts:` keys into `day:` maps, and prunes cache entries older than KEEP_MS. */
@@ -236,28 +290,29 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
     for (const [day, pts] of frozen(keys, dayOf(now - FROZEN_DAYS * DAY_MS))) {
       // In this order (the keys, then the map, write, then delete), a key another
       // session already folded and deleted is always in the map read after it,
-      // and two sessions folding one day write the same union.
+      // and two sessions folding one day write the same union. A map write that
+      // fails deletes nothing: the next tidy folds the day again.
       const read: Record<string, Totals> = {}
       for (const key of pts) {
         const v = await io.load(key)
         if (isTotals(v)) read[key.split(':')[2] ?? ''] = v
       }
       const held = sessionsOf(await io.load(dayKey(day)))
-      if (Object.keys(read).length > 0) await io.save(dayKey(day), { ...held, ...read })
-      for (const key of pts) await io.remove(key)
+      if (Object.keys(read).length > 0 && !(await save(io, dayKey(day), { ...held, ...read }))) continue
+      for (const key of pts) await remove(io, key)
     }
     // A race can delete an entry another session just wrote: one extra lookup.
     for (const key of keys) {
       if (!key.startsWith('ref:')) continue
       const e = entryOf(await io.load(key))
-      if (!e || now - e.at > KEEP_MS) await io.remove(key)
+      if (!e || now - e.at > KEEP_MS) await remove(io, key)
     }
     for (const [key, e] of Object.entries(cache)) if (now - e.at > KEEP_MS) delete cache[key]
   }
 
   /** Empties the cache, every session's: each `ref:` key and nothing else. */
   async function clear(io: Io) {
-    for (const key of await io.keys()) if (key.startsWith('ref:')) await io.remove(key)
+    for (const key of await io.keys()) if (key.startsWith('ref:')) await remove(io, key)
     cache = {}
     io.redraw()
   }
@@ -266,21 +321,20 @@ export function createEnhancer(ttlMs: number, sid = newSid()) {
    * Moves a 0.3/0.4 store (`stats`, `cache`) to this layout. A 0.4 session
    * still running writes both again until it reloads, so this runs at every
    * start: `legacy` is replaced, never added to, and nothing counts twice.
+   * `stats` and `cache` are deleted only once all they hold is written.
    */
   async function migrate(io: Io) {
     const stats = await io.load('stats')
-    if (stats !== undefined) {
-      await io.save('legacy', stats)
-      await io.remove('stats')
-    }
+    if (stats !== undefined && (await save(io, 'legacy', stats))) await remove(io, 'stats')
     const old = await io.load('cache')
     if (old === undefined) return
+    let isCopied = true
     for (const [key, v] of Object.entries(isObject(old) ? old : {})) {
       const e = entryOf(v)
       const held = entryOf(await io.load(refKey(key)))
-      if (e && (!held || held.at < e.at)) await io.save(refKey(key), e)
+      if (e && (!held || held.at < e.at)) isCopied = (await save(io, refKey(key), e)) && isCopied
     }
-    await io.remove('cache')
+    if (isCopied) await remove(io, 'cache')
   }
 
   /** Every session's points, the store's cache, and the last rate limit and error any session saw. */

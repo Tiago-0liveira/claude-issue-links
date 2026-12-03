@@ -7,10 +7,17 @@ const TTL = 5 * 60_000
 
 const copy = (v: unknown) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)))
 
+type Op = 'set' | 'delete'
+
+/** What `$.store` rejects a write with, writing nothing, while another session holds its lock (Claude Code 2.1.335). */
+const locked = (op: Op) => new Error(`$.store.${op} failed: Lock file is already being held`)
+
 /**
  * One session's reach: its own clock, gh and counters, over a store map that
  * other sessions may share, as every session shares the store file. `wait`
  * runs inside each store call, so sessions' calls can be interleaved.
+ * `refuse` answers each write try with the error the store rejects it with,
+ * if any; `tries` lists the key of every write tried, `sleeps` every wait.
  */
 function fakeIo(
   answer: (query: string) => string | Error | Promise<string | Error>,
@@ -23,6 +30,9 @@ function fakeIo(
     redraws: 0,
     calls: 0,
     store,
+    tries: [] as string[],
+    sleeps: [] as number[],
+    refuse: (_op: Op, _key: string): Error | undefined => undefined,
     now: async () => io.time,
     gh: async (query: string) => {
       io.queries.push(query)
@@ -37,13 +47,19 @@ function fakeIo(
     },
     save: async (k: string, v: unknown) => {
       io.calls++
+      io.tries.push(k)
       const c = copy(v)
       await wait()
+      const no = io.refuse('set', k)
+      if (no) throw no
       store.set(k, c)
     },
     remove: async (k: string) => {
       io.calls++
+      io.tries.push(k)
       await wait()
+      const no = io.refuse('delete', k)
+      if (no) throw no
       store.delete(k)
     },
     keys: async () => {
@@ -51,6 +67,7 @@ function fakeIo(
       await wait()
       return [...store.keys()]
     },
+    sleep: async (ms: number) => void io.sleeps.push(ms),
     redraw: () => void io.redraws++,
   }
   return io satisfies Io
@@ -344,43 +361,50 @@ test('4: a 0.4 store migrates with the same totals; migrating again after 0.4 wr
 
 // --- 5. Folding keeps totals ---
 
-test('5: folding keeps the all-time total, also when two sessions fold the same days interleaved step by step', async () => {
-  const at = NOW + 3 * DAY // 2026-12-05: days before 12-03 are frozen
-  const seed: [string, unknown][] = [
-    ['legacy', { total: totals(100, 50, 200), days: { '2026-12-01': totals(4, 2, 8) } }],
-    ['day:2026-12-01', { z: totals(7, 7, 7) }],
-    ['pts:2026-12-01:a', totals(5, 2, 10)],
-    ['pts:2026-12-01:b', totals(3, 1, 4)],
-    ['pts:2026-12-02:c', totals(2, 1, 1)],
-    ['pts:2026-12-03:d', totals(1, 1, 1)],
-    ['pts:2026-12-05:e', totals(1, 1, 1)],
-  ]
-  const whole = totals(100 + 7 + 5 + 3 + 2 + 1 + 1, 50 + 7 + 2 + 1 + 1 + 1 + 1, 200 + 7 + 10 + 4 + 1 + 1 + 1)
-  const check = async (store: Map<string, unknown>) => {
-    const io = fakeIo(reply(0), store)
-    io.time = at
-    const { stats } = await createEnhancer(TTL, 'x').snapshot(io)
-    expect(stats.total).toEqual(whole)
-    expect(stats.days['2026-12-01']).toEqual(totals(4 + 7 + 5 + 3, 2 + 7 + 2 + 1, 8 + 7 + 10 + 4))
-    expect(stats.days['2026-12-02']).toEqual(totals(2, 1, 1))
-  }
-  await check(new Map(seed))
+// A store to fold at FOLD_AT (2026-12-05: days before 12-03 are frozen), and its all-time total.
+const FOLD_AT = NOW + 3 * DAY
+const FOLD_SEED: [string, unknown][] = [
+  ['legacy', { total: totals(100, 50, 200), days: { '2026-12-01': totals(4, 2, 8) } }],
+  ['day:2026-12-01', { z: totals(7, 7, 7) }],
+  ['pts:2026-12-01:a', totals(5, 2, 10)],
+  ['pts:2026-12-01:b', totals(3, 1, 4)],
+  ['pts:2026-12-02:c', totals(2, 1, 1)],
+  ['pts:2026-12-03:d', totals(1, 1, 1)],
+  ['pts:2026-12-05:e', totals(1, 1, 1)],
+]
+const FOLD_WHOLE = totals(100 + 7 + 5 + 3 + 2 + 1 + 1, 50 + 7 + 2 + 1 + 1 + 1 + 1, 200 + 7 + 10 + 4 + 1 + 1 + 1)
 
-  // Session A always first, B always first, alternating, then pseudo-random orders.
+/** The fold store's totals are still all there: all time, and per frozen day. */
+async function checkFold(store: Map<string, unknown>) {
+  const io = fakeIo(reply(0), store)
+  io.time = FOLD_AT
+  const { stats } = await createEnhancer(TTL, 'x').snapshot(io)
+  expect(stats.total).toEqual(FOLD_WHOLE)
+  expect(stats.days['2026-12-01']).toEqual(totals(4 + 7 + 5 + 3, 2 + 7 + 2 + 1, 8 + 7 + 10 + 4))
+  expect(stats.days['2026-12-02']).toEqual(totals(2, 1, 1))
+}
+
+/** Session A always first, B always first, then pseudo-random orders. */
+function foldOrders(): ((n: number) => number)[] {
   const orders: ((n: number) => number)[] = [() => 0, n => n - 1]
   for (let seedNo = 1; seedNo <= 60; seedNo++) {
     const next = random(seedNo)
     orders.push(n => Math.floor(next() * n))
   }
-  for (const pick of orders) {
-    const store = new Map(seed)
+  return orders
+}
+
+test('5: folding keeps the all-time total, also when two sessions fold the same days interleaved step by step', async () => {
+  await checkFold(new Map(FOLD_SEED))
+  for (const pick of foldOrders()) {
+    const store = new Map(FOLD_SEED)
     const steps = lockstep(pick)
     const a = fakeIo(reply(0), store, steps.wait)
     const b = fakeIo(reply(0), store, steps.wait)
-    a.time = b.time = at
+    a.time = b.time = FOLD_AT
     await steps.run(createEnhancer(TTL, 'A').flush(a), createEnhancer(TTL, 'B').flush(b))
 
-    await check(store)
+    await checkFold(store)
     expect([...store.keys()].filter(k => k.startsWith('pts:')).sort()).toEqual(['pts:2026-12-03:d', 'pts:2026-12-05:e'])
     expect(store.get('day:2026-12-01')).toEqual({ z: totals(7, 7, 7), a: totals(5, 2, 10), b: totals(3, 1, 4) })
     expect(store.get('day:2026-12-02')).toEqual({ c: totals(2, 1, 1) })
@@ -442,4 +466,173 @@ test('7: a session whose refs are all fresh in memory makes no store calls while
   expect(io.calls).toBe(2)
   await A.peek(io, ['o/r#1', 'o/r#2'])
   expect(io.calls).toBe(2)
+})
+
+// --- A busy store: write tries the lock turns away, and writes that fail ---
+
+/** Turns about half the write tries away with the lock error, never more than 3 in a row: a later try lands. */
+const busy = (seed: number) => {
+  const next = random(seed)
+  let inRow = 0
+  return (op: Op) => {
+    if (inRow < 3 && next() < 0.5) {
+      inRow++
+      return locked(op)
+    }
+    inRow = 0
+    return undefined
+  }
+}
+
+const messageOf = (v: unknown) => String((v as { message?: unknown } | undefined)?.message)
+
+test('a write the lock turns away is tried again: two busy sessions keep the exact sum and every entry', async () => {
+  const store = new Map<string, unknown>()
+  const a = fakeIo(reply(2), store, jitter(1))
+  const b = fakeIo(reply(3), store, jitter(2))
+  a.refuse = busy(3)
+  b.refuse = busy(4)
+  const A = createEnhancer(TTL, 'a')
+  const B = createEnhancer(TTL, 'b')
+  for (let i = 0; i < 30; i++) {
+    await Promise.all([A.peek(a, [`o/r#${i}`]), B.peek(b, [`x/y#${i}`])])
+    await Promise.all([A.flush(a), B.flush(b)])
+  }
+  // Many tries were turned away; each wait before the next was short.
+  expect(a.sleeps.length + b.sleeps.length).toBeGreaterThan(30)
+  expect(Math.max(...a.sleeps, ...b.sleeps)).toBeLessThanOrEqual(100)
+  const { stats } = await createEnhancer(TTL, 'c').snapshot(fakeIo(reply(0), store))
+  expect(stats.total).toEqual(totals(30 * 2 + 30 * 3, 60, 60))
+  expect([...store.keys()].filter(k => k.startsWith('ref:'))).toHaveLength(60)
+  expect(store.has('error')).toBe(false)
+})
+
+test('a write that fails otherwise is not tried again, and throws out of nothing: the answer stays in memory, the error is recorded', async () => {
+  const io = fakeIo(reply(1))
+  io.refuse = (op, key) => (key.startsWith('ref:') || key === 'rate' ? new Error(`$.store.${op} failed: the store is over 4 MiB`) : undefined)
+  const A = createEnhancer(TTL, 'a')
+  await A.peek(io, ['o/r#1', 'o/r#2'])
+  await A.flush(io)
+  expect(io.sleeps).toEqual([])
+  expect(io.store.has('ref:o/r#1')).toBe(false)
+  expect(io.redraws).toBe(1)
+  expect((await A.peek(io, ['o/r#1', 'o/r#2'])).get('o/r#2')?.title).toBe('PR 2')
+  await A.flush(io)
+  expect(io.queries).toHaveLength(1)
+  const { stats } = await A.snapshot(io)
+  expect(stats.total).toEqual(totals(1, 1, 2))
+  expect(stats.lastError?.message).toContain('the store is over 4 MiB')
+})
+
+test('a lock held past every try: five tries with short jittered waits, then the points wait in memory for the next flush', async () => {
+  const io = fakeIo(reply(2))
+  let isHeld = true
+  io.refuse = (op, key) => (isHeld && key !== 'error' ? locked(op) : undefined)
+  const A = createEnhancer(TTL, 'a')
+  const pts = `pts:${dayOf(NOW)}:a`
+  await A.peek(io, ['o/r#1'])
+  await A.flush(io)
+  expect(io.tries.filter(k => k === pts)).toHaveLength(5)
+  // The points are written first: four waits between their five tries, each about twice the last, jittered down to half.
+  const bounds = [[5, 10], [12.5, 25], [25, 50], [50, 100]]
+  bounds.forEach(([lo = 0, hi = 0], i) => {
+    expect(io.sleeps[i]).toBeGreaterThanOrEqual(lo)
+    expect(io.sleeps[i]).toBeLessThanOrEqual(hi)
+  })
+  expect(io.store.has(pts)).toBe(false)
+  expect(messageOf(io.store.get('error'))).toContain('Lock file is already being held')
+  expect((await A.peek(io, ['o/r#1'])).get('o/r#1')?.title).toBe('PR 1')
+
+  // The lock is free again: the next flush writes the points, with no query; later flushes write nothing more.
+  isHeld = false
+  await A.flush(io)
+  expect(io.store.get(pts)).toEqual(totals(2, 1, 1))
+  expect(io.queries).toHaveLength(1)
+  const tried = io.tries.length
+  await A.flush(io)
+  expect(io.tries).toHaveLength(tried)
+})
+
+test("5: a fold whose day: write fails deletes none of that day's pts: keys; the next tidy folds them", async () => {
+  const store = new Map(FOLD_SEED)
+  const io = fakeIo(reply(0), store)
+  io.time = FOLD_AT
+  io.refuse = (op, key) => (key === 'day:2026-12-01' ? locked(op) : undefined)
+  const A = createEnhancer(TTL, 'A')
+  await A.flush(io)
+  expect([...store.keys()].filter(k => k.startsWith('pts:')).sort()).toEqual(['pts:2026-12-01:a', 'pts:2026-12-01:b', 'pts:2026-12-03:d', 'pts:2026-12-05:e'])
+  expect(store.get('day:2026-12-01')).toEqual({ z: totals(7, 7, 7) })
+  expect(store.get('day:2026-12-02')).toEqual({ c: totals(2, 1, 1) })
+  await checkFold(store)
+
+  io.refuse = () => undefined
+  io.time += 61 * 60_000
+  await A.flush(io)
+  expect([...store.keys()].filter(k => k.startsWith('pts:')).sort()).toEqual(['pts:2026-12-03:d', 'pts:2026-12-05:e'])
+  expect(store.get('day:2026-12-01')).toEqual({ z: totals(7, 7, 7), a: totals(5, 2, 10), b: totals(3, 1, 4) })
+  await checkFold(store)
+})
+
+test('5: folding keeps the all-time total while writes are turned away or fail, two sessions interleaved step by step', async () => {
+  for (const [n, pick] of foldOrders().entries()) {
+    const store = new Map(FOLD_SEED)
+    const steps = lockstep(pick)
+    const a = fakeIo(reply(0), store, steps.wait)
+    const b = fakeIo(reply(0), store, steps.wait)
+    a.time = b.time = FOLD_AT
+    // Odd orders: the lock turns tries away, and each write lands in the end.
+    // Even orders: about a third of the writes fail for good.
+    const isBusy = n % 2 === 1
+    const failing = (seed: number) => {
+      const next = random(seed)
+      return (op: Op) => (next() < 0.3 ? new Error(`$.store.${op} failed: disk I/O error`) : undefined)
+    }
+    a.refuse = isBusy ? busy(100 + n) : failing(100 + n)
+    b.refuse = isBusy ? busy(200 + n) : failing(200 + n)
+    await steps.run(createEnhancer(TTL, 'A').flush(a), createEnhancer(TTL, 'B').flush(b))
+
+    await checkFold(store)
+    if (!isBusy) continue
+    expect([...store.keys()].filter(k => k.startsWith('pts:')).sort()).toEqual(['pts:2026-12-03:d', 'pts:2026-12-05:e'])
+    expect(store.get('day:2026-12-01')).toEqual({ z: totals(7, 7, 7), a: totals(5, 2, 10), b: totals(3, 1, 4) })
+  }
+})
+
+test('4: migration keeps stats while legacy cannot be written, and cache while a copy fails; the next start finishes it', async () => {
+  const store = new Map<string, unknown>([
+    ['cache', { 'o/r#1': { at: NOW - 60_000, info: info('one') }, 'o/r#2': { at: NOW - 120_000, info: info('two') } }],
+    ['stats', OLD_STATS],
+  ])
+  const a = fakeIo(reply(2), store)
+  a.refuse = (op, key) => (key === 'legacy' || key === 'ref:o/r#2' ? locked(op) : undefined)
+  await createEnhancer(TTL, 'a').migrate(a)
+  expect(store.get('stats')).toEqual(OLD_STATS)
+  expect(store.has('legacy')).toBe(false)
+  expect(store.has('cache')).toBe(true)
+  expect(store.get('ref:o/r#1')).toEqual({ at: NOW - 60_000, info: info('one') })
+
+  a.refuse = () => undefined
+  await createEnhancer(TTL, 'b').migrate(a)
+  expect(store.has('stats')).toBe(false)
+  expect(store.has('cache')).toBe(false)
+  expect(store.get('ref:o/r#2')).toEqual({ at: NOW - 120_000, info: info('two') })
+  expect((await createEnhancer(TTL, 'c').snapshot(a)).stats.total).toEqual(OLD_STATS.total)
+})
+
+test('6: clear carries on past a delete that fails, and keeps the points', async () => {
+  const entry = { at: NOW, info: null }
+  const store = new Map<string, unknown>([
+    ['legacy', { total: totals(10, 10, 10), days: {} }],
+    ['ref:o/r#1', entry],
+    ['ref:o/r#2', entry],
+    ['ref:o/r#3', entry],
+  ])
+  const io = fakeIo(reply(1), store)
+  io.refuse = (op, key) => (key === 'ref:o/r#2' ? locked(op) : undefined)
+  const A = createEnhancer(TTL, 'a')
+  await A.clear(io)
+  expect([...store.keys()].filter(k => k.startsWith('ref:'))).toEqual(['ref:o/r#2'])
+  expect(messageOf(store.get('error'))).toContain('ref:o/r#2')
+  expect(io.redraws).toBe(1)
+  expect((await A.snapshot(io)).stats.total).toEqual(totals(10, 10, 10))
 })
