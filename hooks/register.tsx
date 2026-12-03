@@ -1,4 +1,4 @@
-import type { BoxProps, EngineInterface, Register, RenderNode, ResolveInput } from 'claude-code'
+import type { BoxProps, EngineInterface, Register, RenderElement, RenderNode, ResolveInput } from 'claude-code'
 import { createEnhancer, dayOf, type Enhancer, type Io } from './enhancer'
 import type { Info } from './github'
 import { drawable, lineUp, type Drawn, type Piece, type Word } from './inline'
@@ -132,6 +132,11 @@ function cardAbove($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, at
   const c = fitCard(info, ref.label, Math.min(CARD_MAX, at.columns - EDGE), drawnAt)
   const place = above(at, c.width, c.height)
   return cardBox($, e, ref, info, reveal ? { ...place, display: 'none', hover: { display: 'flex' } } : place, at.columns)
+}
+
+/** The message as drawn, with its badges under it when it keeps any. */
+function withBadges($: EngineInterface, e: ResolveInput & { viewport?: { columns: number } }, drawn: RenderElement, shown: Shown[]): RenderElement {
+  return shown.length ? drawBadges($, e, drawn, shown) : drawn
 }
 
 /**
@@ -303,7 +308,7 @@ function drawBlock($: EngineInterface, e: ResolveInput, d: Drawn, tags: Ref[], i
  * answer a plain click (ctrl/cmd-click still opens GitHub): the clicked one's
  * card opens under its block, pushing the rest down.
  */
-function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], infos: Infos, open: Open) {
+function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], infos: Infos, open: Open): { node: RenderElement; hovered: Set<string> } {
   const { Box, Text, Markdown } = $.ui.resolve(e)
   const columns = e.viewport?.columns ?? 80
   const COL = 2
@@ -319,9 +324,11 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
   // around the one holding the open card.
   type Seg = { from: number; to: number; drawn?: Drawn; isOpen: boolean }
   const segs: Seg[] = []
+  const hovered = new Set<string>()
   for (const [from, to] of blockRanges(lines)) {
     const ids = [...lines.slice(from, to).join('\n').matchAll(/#il-(\d+)\)/g)].map(m => Number(m[1]))
     const drawn = ids.some(id => known(id)) ? drawable(lines.slice(from, to), width) : undefined
+    if (drawn) for (const id of ids) if (known(id) && tags[id]) hovered.add(tags[id].key)
     const isOpen = !drawn && openId !== undefined && ids.includes(openId)
     const last = segs.at(-1)
     if (!drawn && !isOpen && last && !last.drawn && !last.isOpen) last.to = to
@@ -332,7 +339,7 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
   const openInfo = openId === undefined ? undefined : known(openId)
   const clickCard = (place: Partial<BoxProps>) => (openRef && openInfo ? cardBox($, e, openRef, openInfo, place, columns) : null)
 
-  return (
+  const node = (
     <Box flexDirection="row">
       <Box width={COL} flexShrink={0}>
         <Text>{e.props.isFirstOfReply ? '⏺' : ' '}</Text>
@@ -351,6 +358,7 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
       </Box>
     </Box>
   )
+  return { node, hovered }
 }
 
 // Every rewrite here changes only what is drawn: the stored message, what the
@@ -362,6 +370,10 @@ export const register: Register = (on, options) => {
   const fallback = typeof options.defaultRepo === 'string' ? options.defaultRepo.trim() : ''
   let repo = fallback
   const isEnhanced = options.enhancer === true
+  const badges = options.badges === 'off' || options.badges === 'without hover' ? options.badges : 'all'
+  /** The badges a message keeps under it, given which refs got a hover card in its text. */
+  const badged = (shown: Shown[], hovered?: Set<string>) =>
+    badges === 'off' ? [] : badges === 'without hover' && hovered ? shown.filter(s => !hovered.has(s.ref.key)) : shown
   const minutes = typeof options.cacheMinutes === 'number' && options.cacheMinutes > 0 ? options.cacheMinutes : 5
   const enhancer = createEnhancer(minutes * 60_000)
   // The card a click opened (experiment, click-cards branch); one at a time.
@@ -392,10 +404,11 @@ export const register: Register = (on, options) => {
     if (!p) return next(e)
     if (!isEnhanced || e.props.isSummary || p.shown.length === 0) {
       const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
-      return p.shown.length ? drawBadges($, e, drawn, p.shown) : drawn
+      return withBadges($, e, drawn, badged(p.shown))
     }
     const { text, tags } = tagLinks(p.text)
-    return drawBadges($, e, drawReply($, e, text, tags, p.infos, open), p.shown)
+    const { node, hovered } = drawReply($, e, text, tags, p.infos, open)
+    return withBadges($, e, node, badged(p.shown, hovered))
   })
 
   // A plain click on a reference link in a reply: opens its card there, or
@@ -412,7 +425,7 @@ export const register: Register = (on, options) => {
     const p = await prepare($, enhancer, isEnhanced, repo, e.props.text)
     if (!p) return next(e)
     const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
-    return p.shown.length ? drawBadges($, e, drawn, p.shown) : drawn
+    return withBadges($, e, drawn, badged(p.shown))
   })
 
   // Question dialog: its text is drawn plain, so the links go in a row above

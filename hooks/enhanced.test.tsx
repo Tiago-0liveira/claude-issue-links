@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 const NOW = Date.parse('2026-12-02T10:00:00')
 const CACHE = {
@@ -122,4 +122,45 @@ test('terminal: a plain click on a link in an unusual block opens its card under
   await $.ui.press({ plugin: 'issue-links', key: 'il-md0', link })
   expect(await drawn()).not.toContain('il-md1')
   await ui.unmount()
+})
+
+// The badge row's own text: a reference, its icon, then the state word.
+const BADGE_42 = '#42  merged'
+const BADGE_17 = '#17  done'
+
+type Body = Parameters<TestBody>
+
+/** Draws one message on the terminal and returns its tree as text; `ready` must have run first. */
+const drawnAs = async ($: Body[0], component: 'AssistantMessage' | 'UserMessage', text: string) => {
+  const props = component === 'AssistantMessage' ? { text, isFirstOfReply: true } : { text, origin: { kind: 'prompt' }, isExpanded: true }
+  const ui = await $.ui.mount({ plugin: 'issue-links', surface: 'terminal', component, props } as never)
+  const tree = JSON.stringify(await ui.drawn())
+  await ui.unmount()
+  return tree
+}
+
+const ready = (on: Body[1]) => {
+  mock.clock(on, { now: NOW })
+  mock.store(on, { cache: CACHE })
+}
+
+test('badges "off": no row under replies or your own messages', { options: { ...ON.options, badges: 'off' } }, async ($, on) => {
+  ready(on)
+  expect(await drawnAs($, 'AssistantMessage', 'Merged #42, closed #17.')).not.toContain(BADGE_42)
+  expect(await drawnAs($, 'UserMessage', 'look at #42')).not.toContain(BADGE_42)
+})
+
+test('badges "without hover": only refs with no hover card in the text keep one', { options: { ...ON.options, badges: 'without hover' } }, async ($, on) => {
+  ready(on)
+  // Both refs drawn by the mod with a hover card: no row.
+  const reply = await drawnAs($, 'AssistantMessage', 'Merged #42, closed #17.')
+  expect(reply).toContain('"il-h0"')
+  expect(reply).not.toContain(BADGE_42)
+  expect(reply).not.toContain(BADGE_17)
+  // #17 only in a block left to markdown (code inside a list item): it keeps its badge.
+  const mixed = await drawnAs($, 'AssistantMessage', 'Merged #42.\n\n- a\n  ```\n  x\n  ```\n  closed #17')
+  expect(mixed).not.toContain(BADGE_42)
+  expect(mixed).toContain(BADGE_17)
+  // Your own message has no hover in its text: its badges stay.
+  expect(await drawnAs($, 'UserMessage', 'look at #42')).toContain(BADGE_42)
 })

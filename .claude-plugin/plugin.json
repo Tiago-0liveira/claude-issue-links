@@ -1,6 +1,6 @@
 {
   "name": "issue-links",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards right on the text, and coloured badges",
   "userConfig": {
     "enhancer": {
@@ -8,6 +8,17 @@
       "title": "Show issue/PR state",
       "description": "Look up each #N with gh: links coloured by state with a GitHub icon, a hover card on each reference in Claude's replies (title, author, review, labels), coloured badges under the message, and coloured links above questions.",
       "default": false
+    },
+    "badges": {
+      "type": "string",
+      "title": "Badges under messages",
+      "description": "The row of references under a message. all: every reference. without hover: only those with no hover card in the text (your own messages, blocks drawn as plain markdown). off: none. The row above a question is always shown.",
+      "options": [
+        "all",
+        "without hover",
+        "off"
+      ],
+      "default": "all"
     },
     "cacheMinutes": {
       "type": "number",
