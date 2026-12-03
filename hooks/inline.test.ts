@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
-import { drawable, piecesOf, wordsOf } from './inline'
+import { drawable, lineUp, piecesOf, words, wordsOf } from './inline'
+import { linkify, tagLinks } from './linkify'
 
 const REF = '[#42](https://github.com/o/r/issues/42#il-0)'
 
@@ -27,7 +28,7 @@ test('drawable takes paragraphs, one-line headings and flat lists, not the rest'
   expect(drawable(['one', 'two'])?.kind).toBe('para')
   expect(drawable(['## Title'])?.kind).toBe('heading')
   const list = drawable(['- a', '  more', '2. b'])
-  expect(list?.kind === 'list' && list.items.map(i => [i.marker, i.words.length])).toEqual([['-', 2], ['2.', 1]])
+  expect(list?.kind === 'list' && list.items.map(i => [i.marker, i.words.length])).toEqual([['-', 3], ['2.', 1]])
   const nested = drawable(['- a', '  - b', '    1. c', '  - d', '- e'])
   expect(nested?.kind === 'list' && nested.items.map(i => i.depth)).toEqual([0, 1, 2, 1, 0])
   expect(drawable(['- a', '  ```', '  x', '  ```'])).toBeUndefined()
@@ -40,4 +41,34 @@ test('drawable takes paragraphs, one-line headings and flat lists, not the rest'
   expect(drawable(['| a | b |', '|---|---|', '| only one |'])).toBeUndefined()
   expect(drawable([`| ${'x'.repeat(130)} |`, '|---|'])).toBeUndefined()
   expect(drawable(['```', 'x', '```'])).toBeUndefined()
+  const stack = drawable(['For #1', '- a', '  a. one', '  b. two', '- b'])
+  expect(stack?.kind === 'stack' && stack.parts.map(p => p.kind)).toEqual(['para', 'list'])
+  expect(drawable(['For #1', '- a', '  ```'])).toBeUndefined()
+})
+
+test('a line break in the source starts a new line, as the markdown renderer draws it', () => {
+  const list = drawable(['- item', '  a. one', '  b. two'])
+  const ws = list?.kind === 'list' ? (list.items[0]?.words ?? []) : []
+  expect(lineUp(ws, 80).map(l => l.map(p => p.word.map(x => x.text).join('')).join(' '))).toEqual(['item', 'a. one', 'b. two'])
+  const para = drawable(['first line', 'second'])
+  expect(para?.kind === 'para' && lineUp(para.words, 80).length).toBe(2)
+})
+
+test('a reference at the edge of bold text leaves no stray markers', () => {
+  const { text } = tagLinks(linkify('**#2375 can not land, #2348** closes', 'o/r', () => ' \uf41b'))
+  const ws = words(text)
+  expect(ws.flat().some(p => p.text.includes('*'))).toBe(false)
+  expect(ws.flat().filter(p => p.tag !== undefined).map(p => [p.text, p.bold, p.icon])).toEqual([
+    ['#2375', true, '\uf41b'],
+    ['#2348', true, '\uf41b'],
+  ])
+  expect(ws.at(-1)?.map(p => [p.text, p.bold ?? false])).toEqual([['closes', false]])
+})
+
+test('lineUp wraps words at the width and says where each starts', () => {
+  const ws = words('aa bbb cccc dd')
+  expect(lineUp(ws, 7).map(l => l.map(p => [p.word.map(x => x.text).join(''), p.col]))).toEqual([
+    [['aa', 0], ['bbb', 3]],
+    [['cccc', 0], ['dd', 5]],
+  ])
 })

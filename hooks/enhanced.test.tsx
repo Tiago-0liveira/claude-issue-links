@@ -29,8 +29,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(tree).toContain('"il-h0"')
     expect(tree).toContain('"il-h1"')
     expect(tree).not.toContain('"il-h2"')
-    expect(tree).toContain('\uf419 #42 merged')
-    expect(tree).toContain('\uf41d #17 done')
+    expect(tree).toContain('#42 \uf419 merged')
+    expect(tree).toContain('#17 \uf41d done')
     expect(tree).not.toContain(' #9 ')
     expect(tree).toContain('#161b22')
     expect(tree).toContain('feat(api): add search endpoint')
@@ -71,7 +71,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     })
     const tree = JSON.stringify(await ui.drawn())
     expect(tree).toContain('#a371f7')
-    expect(tree).toContain('\uf419 #42 merged')
+    expect(tree).toContain('#42 \uf419 merged')
     await ui.unmount()
   })
 }
@@ -113,8 +113,11 @@ test('terminal: a plain click on a link in an unusual block opens its card under
   const opened = await drawn()
   expect(opened).toContain('il-md0')
   expect(opened).toContain('il-md1')
-  expect(opened).toContain('"position":"absolute","top":0')
-  expect(opened).toContain('feat(api): add search endpoint')
+  // In the flow, right under its block and before the next: it covers no text.
+  expect(opened).not.toContain('"position":"absolute","top":0')
+  const card = opened.indexOf('feat(api): add search endpoint')
+  expect(card).toBeGreaterThan(opened.indexOf('il-md1'))
+  expect(card).toBeLessThan(opened.indexOf('il-md2'))
 
   await $.ui.press({ plugin: 'issue-links', key: 'il-md0', link })
   expect(await drawn()).not.toContain('il-md1')

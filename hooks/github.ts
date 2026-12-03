@@ -15,6 +15,8 @@ export type Info = {
   deletions?: number
   comments?: number
   assignees?: string[]
+  /** When it last changed, as GitHub gives it (ISO 8601). */
+  updatedAt?: string
 }
 
 /** A label as GitHub shows it: its name and hex colour (no `#`). */
@@ -31,8 +33,8 @@ export function buildQuery(repo: string, numbers: readonly number[]): string {
     .map(
       n => `n${n}: issueOrPullRequest(number: ${Math.trunc(n)}) {
       __typename
-      ... on Issue { title state stateReason author { login } assignees(first: 3) { nodes { login } } labels(first: 6) { nodes { name color } } comments { totalCount } }
-      ... on PullRequest { title state isDraft author { login } reviewDecision additions deletions labels(first: 6) { nodes { name color } } }
+      ... on Issue { title state stateReason author { login } assignees(first: 3) { nodes { login } } labels(first: 6) { nodes { name color } } comments { totalCount } updatedAt }
+      ... on PullRequest { title state isDraft author { login } reviewDecision additions deletions updatedAt labels(first: 6) { nodes { name color } } }
     }`,
     )
     .join('\n    ')
@@ -57,6 +59,7 @@ type Node = {
   comments?: { totalCount?: number }
   additions?: number
   deletions?: number
+  updatedAt?: string
 }
 
 const REVIEW: Record<string, Info['review']> = {
@@ -87,6 +90,7 @@ export function toInfo(node: Node | null | undefined): Info | null {
       l.name ? [l.color && /^[0-9a-fA-F]{6}$/.test(l.color) ? { name: l.name, color: l.color } : { name: l.name }] : [],
     ),
   }
+  if (typeof node.updatedAt === 'string') info.updatedAt = node.updatedAt
   if (isPr) {
     const review = REVIEW[node.reviewDecision ?? '']
     if (review) info.review = review

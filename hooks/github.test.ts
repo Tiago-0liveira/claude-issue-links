@@ -44,3 +44,9 @@ test('parseResponse reads data on a partial error, a missing number as null', as
   expect(() => parseResponse('gh: not logged in', [1])).toThrow()
   expect(() => parseResponse('{"errors":[]}', [1])).toThrow()
 })
+
+test('the query asks when each item last changed, and toInfo keeps it', async () => {
+  expect(buildQuery('o/r', [1]).match(/updatedAt/g)?.length).toBe(2)
+  expect(toInfo({ __typename: 'Issue', title: 'T', state: 'OPEN', updatedAt: '2026-11-26T12:00:00Z' })?.updatedAt).toBe('2026-11-26T12:00:00Z')
+  expect(toInfo({ __typename: 'Issue', title: 'T', state: 'OPEN' })).not.toHaveProperty('updatedAt')
+})
