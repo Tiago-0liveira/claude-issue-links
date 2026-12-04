@@ -3,7 +3,7 @@ import { createEnhancer, dayOf, type Enhancer, type Io } from './enhancer'
 import { capOf, type Info, type Rel } from './github'
 import { drawable, lineUp, type Drawn, type Piece, type Word } from './inline'
 import { blockRanges, findRefs, linkify, questionText, refsInMarkdown, refSpans, repoOfRemote, tagLinks, tagOf, type Ref } from './linkify'
-import { badgeText, CARD_BG, cells, COLOR, cutCells, fitCard, iconOf, INK, placeAbove, relLabel, stackOf, WORD, type Parts, type Seg, type Stack } from './look'
+import { badgeText, cardBgOf, CARD_BG, cells, hexOf, COLOR, cutCells, iconOf, INK, relLabel, stackOf, WORD, type Parts, type Seg, type Stack } from './look'
 
 // At most this many references get a link above a question (12 rows there)
 // or a badge under a message.
@@ -91,52 +91,10 @@ const only = <T extends object>(props: T): T =>
 /** Where a word sits: its column in the conversation, and the conversation's width. */
 type At = { col: number; columns: number }
 
-/** The place of a card shown above something at `at.col` (see `placeAbove`). */
-const above = (at: At, width: number, height: number): Partial<BoxProps> => ({ position: 'absolute', ...placeAbove(at.col, at.columns, width, height, EDGE) })
-
-/** The card of one reference: state, kind, title, author and more, labels; every row one line. */
-function cardBox($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, place: Partial<BoxProps>, columns: number) {
-  const { Box, Text, Link } = $.ui.resolve(e)
-  const c = fitCard(info, ref.label, Math.min(CARD_MAX, columns - EDGE), drawnAt)
-  return (
-    <Box
-      {...place}
-      width={c.width}
-      flexShrink={0}
-      flexDirection="column"
-      borderStyle="round"
-      borderColor={COLOR[info.state]}
-      paddingX={1}
-      backgroundColor={CARD_BG}
-    >
-      <Text wrap="truncate">
-        <Text bold color={COLOR[info.state]}>{c.header}</Text>
-        <Text bold color={INK.pillText} backgroundColor={COLOR[info.state]}>{c.pill}</Text>
-        {c.kind ? <Text color={INK.muted}>{c.kind}</Text> : null}
-        {c.age ? <Text color={INK.muted}>{c.gap + c.age}</Text> : null}
-      </Text>
-      <Text wrap="truncate">
-        <Link href={ref.url}>
-          <Text bold color={INK.title}>{c.title}</Text>
-        </Link>
-      </Text>
-      <Text wrap="truncate">
-        {c.meta.flatMap((m, j) => [
-          ...(j > 0 ? [<Text color={INK.muted}>{'  '}</Text>] : []),
-          <Text color={m.color} bold={m.bold === true}>{m.text}</Text>,
-        ])}
-      </Text>
-      {c.labels.length > 0 && (
-        <Text wrap="truncate">
-          {c.labels.flatMap((l, j) => [
-            ...(j > 0 ? [<Text>{' '}</Text>] : []),
-            <Text color={l.fg} backgroundColor={l.bg}>{l.text}</Text>,
-          ])}
-        </Text>
-      )}
-    </Box>
-  )
-}
+// The cards' fill, from the settings (see `register`), and whether it
+// reaches the border's cells too.
+let cardBg = CARD_BG
+let isBorderFilled = true
 
 // Which parts of the stack the settings show (see `register`).
 let parts: Parts = { parent: true, blockers: true, subIssues: true, links: true }
@@ -146,7 +104,7 @@ let parts: Parts = { parent: true, blockers: true, subIssues: true, links: true 
  * sub-issues and links the settings show, laid out for that column; none when
  * there is nothing but the card. Every place that shows a card draws this.
  */
-const stackFor = (ref: Ref, info: Info, infos: Infos, at: At): Stack | undefined =>
+const stackFor = (ref: Ref, info: Info, infos: Infos, at: At): Stack =>
   stackOf(info, ref, {
     col: at.col,
     columns: at.columns,
@@ -155,13 +113,14 @@ const stackFor = (ref: Ref, info: Info, infos: Infos, at: At): Stack | undefined
     parts,
     known: key => infos.get(key) ?? undefined,
     now: drawnAt,
-  })
+    isAlwaysFramed: true,
+  })!
 
 /** One run of a stack's row: its look, and a link when it names an issue or PR. */
-function segOf($: EngineInterface, e: ResolveInput, seg: Seg) {
+function segOf($: EngineInterface, e: ResolveInput, seg: Seg, fill?: string) {
   const { Text, Link } = $.ui.resolve(e)
   const text = (
-    <Text {...only({ color: seg.color, backgroundColor: seg.bg, bold: seg.bold === true, dimColor: seg.dim === true })}>{seg.text}</Text>
+    <Text {...only({ color: seg.color, backgroundColor: seg.bg ?? fill, bold: seg.bold === true, dimColor: seg.dim === true })}>{seg.text}</Text>
   )
   return seg.href ? <Link href={seg.href}>{text}</Link> : text
 }
@@ -183,9 +142,9 @@ function stackBox($: EngineInterface, e: ResolveInput, stack: Stack, place: Part
             left={run.x}
             width={run.segs.reduce((n, g) => n + cells(g.text), 0)}
             height={1}
-            backgroundColor={CARD_BG}
+            {...(isBorderFilled ? { backgroundColor: cardBg } : {})}
           >
-            <Text wrap="truncate">{run.segs.map(seg => segOf($, e, seg))}</Text>
+            <Text wrap="truncate">{run.segs.map(seg => segOf($, e, seg, isBorderFilled || seg.isBorder ? undefined : cardBg))}</Text>
           </Box>
         )),
       )}
@@ -198,16 +157,13 @@ function cardAbove($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, in
   const hidden = (place: Partial<BoxProps>): Partial<BoxProps> => (reveal ? { ...place, display: 'none', hover: { display: 'flex' } } : place)
   const stack = stackFor(ref, info, infos, at)
   // Its bottom line on the row above the reference, as the card's.
-  if (stack) return stackBox($, e, stack, hidden({ position: 'absolute', top: stack.top, left: stack.place.left - at.col }))
-  const c = fitCard(info, ref.label, Math.min(CARD_MAX, at.columns - EDGE), drawnAt)
-  return cardBox($, e, ref, info, hidden(above(at, c.width, c.height)), at.columns)
+  return stackBox($, e, stack, hidden({ position: 'absolute', top: stack.top, left: stack.place.left - at.col }))
 }
 
 /** The stack (or card) a click opens under a block, in the flow: placed as from the block's first column. */
 function cardUnder($: EngineInterface, e: ResolveInput, ref: Ref, info: Info, infos: Infos, columns: number, col: number) {
   const stack = stackFor(ref, info, infos, { col: 0, columns: columns - col })
-  if (stack) return stackBox($, e, stack, { marginTop: 1, marginLeft: stack.place.left })
-  return cardBox($, e, ref, info, { marginTop: 1 }, columns)
+  return stackBox($, e, stack, { marginTop: 1, marginLeft: stack.place.left })
 }
 
 /** The message as drawn, with its badges under it when it keeps any. */
@@ -452,6 +408,8 @@ export const register: Register = (on, options) => {
     badges === 'off' ? [] : badges === 'without hover' && hovered ? shown.filter(s => !hovered.has(s.ref.key)) : shown
   const minutes = typeof options.cacheMinutes === 'number' && options.cacheMinutes > 0 ? options.cacheMinutes : 5
   const enhancer = createEnhancer(minutes * 60_000, undefined, capOf(options.subIssueCap))
+  cardBg = cardBgOf(options.cardBackground)
+  isBorderFilled = options.fillBorder !== false
   // Each part of the stack has its own switch; off only hides it there: the
   // query still asks it, and # and #N/ still list it.
   parts = {
@@ -489,6 +447,18 @@ export const register: Register = (on, options) => {
       return { text: 'Cache cleared.' }
     }
     return { text: `Repo for bare #N: ${repo || 'none (not in a GitHub repo, no fallback repo set)'}\n${await report(enhancer, ioOf($), isEnhanced, minutes)}` }
+  })
+
+  // Card background: a hex colour or empty (the default), stored as the fill
+  // it draws, which applies at once.
+  on('config.set', async ($, e, next) => {
+    if (!/^issue-links(@[^.]*)?\.cardBackground$/.test(e.key)) return next(e)
+    const typed = typeof e.value === 'string' ? e.value.trim() : ''
+    const fill = typed ? hexOf(typed) : CARD_BG
+    if (!fill) return { deny: `"${typed}" is not a hex colour: use #rgb or #rrggbb, such as #1e1e2e` }
+    const result = await next({ ...e, value: fill })
+    if (result.deny === undefined) cardBg = fill
+    return result
   })
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {

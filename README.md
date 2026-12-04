@@ -61,6 +61,8 @@ Answer `y` to add the marketplace and pick the user scope. Links work right away
 |---|---|---|
 | Show issue/PR state | off | Looks each reference up with `gh` for icons, badges and hover cards |
 | Badges under messages | all | The row of references under a message: `all`; `without hover` keeps only references with no hover card in the text (your own messages, blocks left as plain markdown); `off` hides the row. The row above a question always shows |
+| Card background | `#161b22` | The hover cards' fill, as a hex colour. Set it to your terminal's background so the cards blend in |
+| Card background under the border | on | Fill the border's cells with the card background too; off leaves the border on the terminal's background |
 | Cache minutes | 5 | How long a looked-up issue or PR is reused before asking GitHub again |
 | Sub-issues shown | 8 | How many sub-issues the card lists before `+N more`, in GitHub's order. At most 20, as more would cost more points; `#N/` in the prompt reaches the rest |
 | Stack: parent, blockers, sub-issues, linked PRs | on | One switch per part of the stack around the card. Off only hides that part there: `#` and `#N/` still list it. With all four off the card is as before |

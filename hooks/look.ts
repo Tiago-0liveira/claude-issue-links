@@ -20,8 +20,17 @@ export function iconOf(info: Pick<Info, 'kind' | 'state'>): string {
   return (info.kind === 'pr' ? PR_ICON[info.state] : ISSUE_ICON[info.state]) ?? (info.kind === 'pr' ? '\uf407' : '\uf41b')
 }
 
-/** The card's fill: GitHub's dark-mode panel colour. */
+/** The card's fill by default: GitHub's dark-mode panel colour. */
 export const CARD_BG = '#161b22'
+
+/** A hex colour (`#rgb` or `#rrggbb`, the `#` optional) in lower case with its `#`; none when it is not one. */
+export function hexOf(text: unknown): string | undefined {
+  const hex = typeof text === 'string' ? text.trim().replace(/^#/, '').toLowerCase() : ''
+  return /^([0-9a-f]{3}|[0-9a-f]{6})$/.test(hex) ? `#${hex}` : undefined
+}
+
+/** The card fill a setting names; empty or not a hex colour keeps the default. */
+export const cardBgOf = (setting: unknown): string => hexOf(setting) ?? CARD_BG
 
 // GitHub's own state colours.
 export const COLOR: Record<State, string> = {
@@ -222,7 +231,7 @@ export function placeAbove(col: number, columns: number, width: number, height: 
 // --- The hover stack: the card with its relations around it, in one frame ---
 
 /** A run of a row in the stack: its text and look; `href` makes it a link. */
-export type Seg = { text: string; color?: string; bg?: string; bold?: boolean; dim?: boolean; href?: string }
+export type Seg = { text: string; color?: string; bg?: string; bold?: boolean; dim?: boolean; href?: string; isBorder?: true }
 /** One row of a section, never wider than the section. */
 export type Line = Seg[]
 
@@ -322,6 +331,8 @@ export type StackOptions = {
   now?: number
   /** A width every section takes, for the one-column layout. */
   width?: number
+  /** A stack for the card alone too, when nothing else shows (its outline drawn as text, so the fill reaches it). */
+  isAlwaysFramed?: boolean
 }
 
 // The side column's width, borders included.
@@ -489,7 +500,7 @@ export function frameOf(sections: Section[], color: string): Frame {
     for (let x = 0; x < width; x++) {
       const d = lines[y]?.[x] ?? 0
       if (d) {
-        add(x, { text: GLYPH[d] ?? '┼', color }, true)
+        add(x, { text: GLYPH[d] ?? '┼', color, isBorder: true }, true)
         continue
       }
       const s = sections.find(s => y > s.y1 && y < s.y2 && x > s.x1 && x < s.x2)
@@ -532,7 +543,7 @@ export type Stack = { frame: Frame; place: Placement; top: number }
  */
 export function stackOf(info: Info, ref: StackRef, o: StackOptions & { col: number; columns: number; edge: number }): Stack | undefined {
   let s = sectionsOf(info, ref, o)
-  if (!hasSections(s)) return undefined
+  if (!hasSections(s) && !o.isAlwaysFramed) return undefined
   const place = placeStack(o.col, o.columns, s.mainWidth, s.sideWidth, o.edge)
   // One column: every section takes the widest one's width.
   if (place.side === 'below') s = sectionsOf(info, ref, { ...o, width: place.width })

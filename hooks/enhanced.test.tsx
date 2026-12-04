@@ -130,7 +130,7 @@ test('terminal: a plain click on a link in an unusual block opens its card under
   const drawn = async () => JSON.stringify(await ui.drawn())
   expect(await drawn()).toContain('il-md0')
   expect(await drawn()).not.toContain('il-md1')
-  expect(await drawn()).not.toContain('"position":"absolute","top":0')
+  expect(await drawn()).not.toContain('"marginTop":1,"marginLeft"')
 
   const link = { href: 'https://github.com/acme/app/issues/42#il-0' }
   await $.ui.press({ plugin: 'issue-links', key: 'il-md0', link })
@@ -138,7 +138,7 @@ test('terminal: a plain click on a link in an unusual block opens its card under
   expect(opened).toContain('il-md0')
   expect(opened).toContain('il-md1')
   // In the flow, right under its block and before the next: it covers no text.
-  expect(opened).not.toContain('"position":"absolute","top":0')
+  expect(opened).toMatch(/"marginTop":1,"marginLeft":\d+,"width":\d+/)
   const card = opened.indexOf('feat(api): add search endpoint')
   expect(card).toBeGreaterThan(opened.indexOf('il-md1'))
   expect(card).toBeLessThan(opened.indexOf('il-md2'))
@@ -167,6 +167,23 @@ const ready = (on: Body[1]) => {
   mock.clock(on, { now: NOW })
   mock.store(on, REFS)
 }
+
+test('a card background in the settings fills every card', { options: { ...ON.options, cardBackground: '1E1E2E' } }, async ($, on) => {
+  ready(on)
+  const reply = await drawnAs($, 'AssistantMessage', 'Merged #42, closed #17.')
+  expect(reply).toContain('"il-h0"')
+  expect(reply).toContain('"backgroundColor":"#1e1e2e"')
+  expect(reply).not.toContain('#161b22')
+})
+
+test('with the border left unfilled, only the card\'s inside takes the background', { options: { ...ON.options, cardBackground: '#1e1e2e', fillBorder: false } }, async ($, on) => {
+  ready(on)
+  const reply = await drawnAs($, 'AssistantMessage', 'Merged #42.')
+  // The fill sits on the inside's runs of text, never on a row's box or a border glyph.
+  expect(reply).toContain('"backgroundColor":"#1e1e2e","bold":true},"children":["feat(api): add search endpoint"]')
+  expect(reply).not.toContain('"height":1,"backgroundColor"')
+  expect(reply).not.toMatch(/"backgroundColor":"#1e1e2e"\},"children":\["[╭╮╰╯│─]/)
+})
 
 test('badges "off": no row under replies or your own messages', { options: { ...ON.options, badges: 'off' } }, async ($, on) => {
   ready(on)
@@ -276,8 +293,10 @@ test('2 and 11: an issue with nothing related, and an entry cached by 0.5, draw 
   mock.store(on, STACK_REFS)
   for (const text of ['See #61.', 'See #60.']) {
     const { tree } = await stackTree($, text, 160)
-    expect(tree).toContain('"borderStyle":"round"')
-    expect(tree).not.toContain('╭')
+    // The card alone, its outline drawn as text so the fill reaches it: one box, no joins.
+    expect(tree).toContain('╭')
+    expect(tree).not.toContain('"borderStyle"')
+    expect(tree).not.toMatch(/[├┤┬┴┼]/)
     expect(tree).not.toContain('"parent  "')
   }
 })
@@ -327,7 +346,7 @@ test("12: all four off draws exactly today's card", ALL_OFF, async ($, on) => {
   const today = (await stackTree($, 'Start from #62.', 160)).tree.replaceAll('62', '26')
   const off = (await stackTree($, WIDE, 160)).tree
   expect(off).toBe(today)
-  expect(off).toContain('"borderStyle":"round"')
+  expect(off).not.toMatch(/[├┤┬┴┼]/)
 })
 
 /** gh and git as the tests answer them: the branch PR is #52, a looked-up number an open issue named after it; gh answers `lateMs` late. */

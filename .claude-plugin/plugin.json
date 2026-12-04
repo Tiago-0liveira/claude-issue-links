@@ -1,6 +1,6 @@
 {
   "name": "issue-links",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards with each issue's parent, blockers, sub-issues and linked PRs, coloured badges, and # autocomplete",
   "userConfig": {
     "enhancer": {
@@ -19,6 +19,18 @@
         "off"
       ],
       "default": "all"
+    },
+    "cardBackground": {
+      "type": "string",
+      "title": "Card background",
+      "description": "The hover cards' fill, as a hex colour such as #1e1e2e. Set it to your terminal's background so the cards blend in. Empty: GitHub's dark panel, #161b22.",
+      "default": "#161b22"
+    },
+    "fillBorder": {
+      "type": "boolean",
+      "title": "Card background under the border",
+      "description": "Fill the cells of the card's border with the card background too. Off: the border sits on the terminal's own background.",
+      "default": true
     },
     "cacheMinutes": {
       "type": "number",

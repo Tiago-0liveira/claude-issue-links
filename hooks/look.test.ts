@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { Info, State } from "./github"
-import { ago, card, cells, COLOR, fitCard, frameOf, hasSections, iconOf, INK, itemRow, itemSeg, placeAbove, placeStack, plain, progress, sectionsOf, stackOf, type Frame, type Line, type Parts, type Section } from "./look"
+import { ago, card, cardBgOf, cells, COLOR, fitCard, frameOf, hasSections, iconOf, INK, itemRow, itemSeg, placeAbove, placeStack, plain, progress, sectionsOf, stackOf, type Frame, type Line, type Parts, type Section } from "./look"
 
 test('each type and state gets its GitHub icon', async () => {
   expect(iconOf({ kind: 'pr', state: 'open' })).toBe('')
@@ -298,7 +298,7 @@ test('the frame leaves the cells outside the sections see-through: each row is d
   expect(f.rows[1]?.map(s => s.x)).toEqual([0])
   expect(f.rows[5]?.map(s => s.x)).toEqual([7])
   // Frame glyphs in the colour asked; a row's content keeps its own.
-  expect(f.rows[0]?.[0]?.segs[0]).toEqual({ text: '╭──────┬────╮', color: '#3fb950' })
+  expect(f.rows[0]?.[0]?.segs[0]).toEqual({ text: '╭──────┬────╮', color: '#3fb950', isBorder: true })
 })
 
 test('the stack for #26: one frame in its state colour, sub-issues right, left or below as the window allows (1)', () => {
@@ -325,4 +325,11 @@ test('the stack for #26: one frame in its state colour, sub-issues right, left o
   expect(right?.top).toBe(-(right?.frame.height ?? 0))
   // Nothing but the card: no stack, today's card is drawn.
   expect(stackOf({ ...EPIC, rel: {} }, REF26, { col: 4, columns: 160, edge: 2, max: 64, parts: ALL, known: () => undefined })).toBeUndefined()
+})
+
+test('the card background setting: hex with or without #, else the default', () => {
+  expect(cardBgOf('#1e1e2e')).toBe('#1e1e2e')
+  expect(cardBgOf(' 1E1E2E ')).toBe('#1e1e2e')
+  expect(cardBgOf('#fff')).toBe('#fff')
+  for (const bad of ['', 'black', '#12345', '#ggg', undefined, 42]) expect(cardBgOf(bad)).toBe('#161b22')
 })
