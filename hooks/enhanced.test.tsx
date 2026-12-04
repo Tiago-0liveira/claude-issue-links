@@ -547,3 +547,65 @@ test('12: with all four switches off, the query, # and #N/ are as with all on', 
   expect(rows.map(r => r.description).slice(0, 4)).toEqual(['this branch', 'in this session', 'in this session', 'parent of #26'])
   expect((await prompt($).autocomplete(typed('#26/'))).suggestions).toHaveLength(15)
 })
+
+// The reply that showed the gap: a table wider than the window, its first
+// column written by Claude as links.
+const WIDE_TABLE = [
+  '| # | What | Decision |',
+  '|---|---|---|',
+  '| [#42](https://github.com/acme/app/pull/42) | Linking a worker to a user ignores the core user rules (rank, visibility) and nobody notices until much later | None for this half. The other half (another company holding the username) goes with #17 and needs the PO. |',
+  '| [#17](https://github.com/acme/app/issues/17) | Short | None needed |',
+].join('\n')
+
+test('a wide table is drawn by the mod, wrapped to the window, with a hover card on every reference in it', ON, async ($, on) => {
+  mock.clock(on, { now: NOW })
+  mock.store(on, REFS)
+  const ui = await $.ui.mount({ plugin: 'issue-links', surface: 'terminal', component: 'AssistantMessage', props: { text: WIDE_TABLE, isFirstOfReply: true }, viewport: { columns: 100, rows: 50 } })
+  const tree = JSON.stringify(await ui.drawn())
+  expect(await ui.findAll({ type: 'Markdown' })).toHaveLength(0)
+  // Three sightings, each with its card: the two written links and the bare #17.
+  for (const key of ['"il-h0"', '"il-h1"', '"il-h2"']) expect(tree).toContain(key)
+  expect(tree).toContain('"#42 "')
+  // The written link keeps its address.
+  expect((await ui.findAll({ type: 'Link' })).map(l => JSON.stringify(l)).some(h => h.includes('"https://github.com/acme/app/pull/42"'))).toBe(true)
+  // Borders run down every line of a wrapped row, and a rule parts the rows.
+  expect(tree).toContain('│ \\n│ ')
+  expect(tree.split('├').length - 1).toBe(2)
+  // No line is wider than the window.
+  const top = /┌[─┬]+┐/.exec(tree)?.[0] ?? ''
+  expect(top.length).toBeLessThanOrEqual(100 - 4)
+  expect(top.length).toBeGreaterThan(80)
+  await ui.unmount()
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`${surface}: each reference in a question has a row with its title above the dialog`, ON, async ($, on) => {
+    mock.clock(on, { now: NOW })
+    mock.store(on, REFS)
+    const ask = async (question: string) => {
+      const ui = await $.ui.mount({
+        plugin: 'issue-links',
+        surface,
+        component: 'AskUserQuestion',
+        props: { tool: 'AskUserQuestion', questions: [{ question, header: 'h', multiSelect: false, options: [] }] },
+      })
+      const tree = JSON.stringify(await ui.drawn())
+      await ui.unmount()
+      return tree
+    }
+    const two = await ask('Rebase #42 onto #17, or wait for #9?')
+    expect(two).toContain('#42  merged')
+    expect(two).toContain('  feat(api): add search endpoint')
+    expect(two).toContain('  Search returns stale results')
+    expect(two).toContain('"#9"')
+    expect(two).not.toContain('Refs: ')
+    // Twelve still get a row each, cut to one row of the dialog's budget.
+    const twelve = await ask(`#42 #17 ${Array.from({ length: 10 }, (_, i) => `#${100 + i}`).join(' ')}`)
+    expect(twelve).toContain('  feat(api): add search en…')
+    expect(twelve).not.toContain('Refs: ')
+    // More than that: the one row of links.
+    const many = await ask(`#42 #17 ${Array.from({ length: 11 }, (_, i) => `#${100 + i}`).join(' ')}`)
+    expect(many).toContain('Refs: ')
+    expect(many).not.toContain('feat(api)')
+  })
+}

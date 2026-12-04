@@ -12,11 +12,11 @@ Claude says `#39`. You see whether #39 is open, merged or closed, and hovering i
 
 ## What you get
 
-**Every `#N` becomes a link in its state colour, with GitHub's own icon:** green for open, purple for merged or done, red for closed, and grey for a draft, not planned or duplicate. Cmd-click opens it.
+**Every `#N` becomes a link in its state colour, with GitHub's own icon:** green for open, purple for merged or done, red for closed, and grey for a draft, not planned or duplicate. Cmd-click opens it. A link Claude wrote itself to an issue or PR (`[#12](https://github.com/…/issues/12)`) gets the same.
 
 **Hover a reference for its card**, right where it sits in the text. The card shows the state, the title, the author, `+/−` lines or assignees and comments, and the labels in their GitHub colours. It opens above the reference and stays inside the window.
 
-The cards work in paragraphs, headings, lists (nested ones too), quotes and tables:
+The cards work in paragraphs, headings, lists (nested ones too), quotes and tables. A table too wide for the window is wrapped to fit it, as Claude Code wraps its own:
 
 <p align="center">
 <img src="assets/card-epic.png" width="334" alt="Card for open epic #1 with assignee, comments and label">
@@ -35,7 +35,7 @@ The cards work in paragraphs, headings, lists (nested ones too), quotes and tabl
 
 A PR's card lists the issues it closes, and the ones its description says it "contributes to". Every number in the stack is a link, and items that are no longer open are dim. Each part has its own switch in the settings.
 
-**A badge row under each message** sums up every reference in it, and each badge has the same card on hover. Questions Claude asks you get a row of coloured references above the question box as well.
+**A badge row under each message** sums up every reference in it, and each badge has the same card on hover. Questions Claude asks you get a row for each reference above the question box, with its state and title: Claude Code lets nothing pop up over a question, so what the card would say is written out.
 
 **`#` in the prompt suggests references.** This branch's open PR comes first, then the references mentioned in this session, then their parents, blockers, sub-issues and linked PRs. Each row says why it is there (`this branch`, `sub-issue of #26`, `blocks #26, #27`). Type digits to match a number or words to match a title; a number not seen yet is looked up. `#26/` lists everything related to #26 in the order the card shows it, past the cap too. Taking a row writes the plain `#27`.
 
@@ -85,8 +85,9 @@ Answer `y` to add the marketplace and pick the user scope. Links work right away
 ## Limits
 
 - Hover in the text works on Claude's replies. Your own prompts get links and icons, and their badges carry the cards.
-- Blocks the mod can't redraw (a list item holding code, a table wider than 120 columns) stay as Claude Code draws them. There, a plain click on a reference opens its card under the block, after a short pause while Claude Code rules out a double-click.
-- Redrawn blocks aim to match Claude Code's own drawing, but small differences are possible (inline code colour, list markers).
+- Blocks the mod can't redraw (a list item holding code or a quote, a table with a word too long to fit, such as a file path) stay as Claude Code draws them. There, a plain click on a reference opens its card under the block, after a short pause while Claude Code rules out a double-click.
+- Redrawn blocks aim to match Claude Code's own drawing, but small differences are possible (inline code colour, list markers, a table's header on the left).
+- No hover over a question: Claude Code refuses it there. With more than 12 references in one question, they share one row without titles.
 - Tool output, such as what `gh` or `git log` printed, is left as it was.
 - Autocomplete rows are plain text in Claude Code: they show the icon, not its colour. Only tokens that start with `#` are completed.
 - A PR that only "contributes to" an issue shows on the PR's card, not on the issue's: GitHub lists it from the PR's side only.

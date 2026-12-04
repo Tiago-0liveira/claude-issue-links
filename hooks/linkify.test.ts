@@ -82,3 +82,31 @@ test('refSpans finds each reference where it stands, by the rules linkify uses',
   ])
   expect(refSpans('#9 and a/b#1', '').map(s => s.ref.key)).toEqual(['a/b#1'])
 })
+
+test('a link Claude wrote to a GitHub issue or PR is a reference too, its text and address kept', () => {
+  const pull = 'https://github.com/acme/app/pull/42'
+  expect(linkify(`| [#7](${url(7)}) | [the fix](${pull}) |`, 'acme/app', r => ` <${r.label}>`)).toBe(
+    `| **[#7](${url(7)})** <#7> | **[the fix](${pull})** <#42> |`,
+  )
+  // Bold of its own is not doubled.
+  expect(linkify(`**[#7](${url(7)})** and **[#8](${url(8)}) too**`)).toBe(`**[#7](${url(7)})** and ****[#8](${url(8)})** too**`)
+  expect(refsInMarkdown(`[#7](${url(7)}) #9 [x](${url(3, 'o/r')}) [#7](${url(7)})`, 'acme/app')).toEqual([
+    { label: '#7', url: url(7), key: 'acme/app#7' },
+    { label: '#9', url: url(9), key: 'acme/app#9' },
+    { label: 'o/r#3', url: url(3, 'o/r'), key: 'o/r#3' },
+  ])
+  // Further than the issue itself, styled text, or another site: a link as written.
+  for (const text of [`[note](${url(7)}#issuecomment-1)`, `[files](${pull}/files)`, `[\`#7\`](${url(7)})`, '[#7](https://gitlab.com/acme/app/issues/7)'])
+    expect(linkify(text)).toBe(text)
+})
+
+test('tagLinks names a link by its reference when its text is not one', () => {
+  const pull = 'https://github.com/acme/app/pull/42'
+  const { text, tags } = tagLinks(linkify(`[the fix](${pull}) and [x](${url(3, 'o/r')}) and o/r#4`, 'acme/app'), 'acme/app')
+  expect(text).toBe(`**[the fix](${pull}#il-0)** and **[x](${url(3, 'o/r')}#il-1)** and **[o/r#4](${url(4, 'o/r')}#il-2)**`)
+  expect(tags).toEqual([
+    { label: '#42', url: pull, key: 'acme/app#42' },
+    { label: 'o/r#3', url: url(3, 'o/r'), key: 'o/r#3' },
+    { label: 'o/r#4', url: url(4, 'o/r'), key: 'o/r#4' },
+  ])
+})

@@ -1,6 +1,6 @@
 {
   "name": "issue-links",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Turns #1234 and owner/repo#1234 in Claude Code chat into clickable GitHub links; optional live state via gh, with GitHub icons, hover cards with each issue's parent, blockers, sub-issues and linked PRs, coloured badges, and # autocomplete",
   "userConfig": {
     "enhancer": {

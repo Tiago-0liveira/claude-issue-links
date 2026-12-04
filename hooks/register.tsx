@@ -261,12 +261,16 @@ function drawWord($: EngineInterface, e: ResolveInput, w: Word, tags: Ref[], inf
   )
 }
 
-/** Words in lines `width` cells wide, the first starting at column `col`. */
-function drawLines($: EngineInterface, e: ResolveInput, ws: Word[], tags: Ref[], infos: Infos, bold: boolean, col: number, width: number, columns: number) {
+/**
+ * Words in lines `width` cells wide, the first starting at column `col`. A
+ * paragraph is never laid out narrower than 8 cells; a table's cell is as
+ * wide as its column (`least` 1), which holds its longest word.
+ */
+function drawLines($: EngineInterface, e: ResolveInput, ws: Word[], tags: Ref[], infos: Infos, bold: boolean, col: number, width: number, columns: number, least = 8) {
   const { Box } = $.ui.resolve(e)
   return (
     <Box flexDirection="column" flexShrink={0}>
-      {lineUp(ws, Math.max(8, width)).map(line => (
+      {lineUp(ws, Math.max(least, width)).map(line => (
         <Box flexDirection="row">
           {line.map((p, i) => drawWord($, e, p.word, tags, infos, bold, { col: col + p.col, columns }, i === line.length - 1))}
         </Box>
@@ -289,30 +293,46 @@ function drawBlock($: EngineInterface, e: ResolveInput, d: Drawn, tags: Ref[], i
   if (d.kind === 'table') {
     const line = (l: string, m: string, r: string) => <Text dimColor>{l + d.widths.map(w => '─'.repeat(w + 2)).join(m) + r}</Text>
     const starts = d.widths.map((_, i) => col + 2 + d.widths.slice(0, i).reduce((n, w) => n + w + 3, 0))
+    // A row is as tall as its tallest cell, and its borders run down all of it.
+    const tall = (cs: Word[][]) => Math.max(1, ...cs.map((c, i) => lineUp(c, Math.max(1, d.widths[i] ?? 0)).length))
+    const bar = (text: string, rows: number) => <Text dimColor>{Array.from({ length: rows }, () => text).join('\n')}</Text>
     const tr = (cs: Word[][], bold: boolean) => (
       <Box flexDirection="row">
         {cs.map((c, i) => (
           <Box flexDirection="row">
-            <Text dimColor>{'│ '}</Text>
+            {bar('│ ', tall(cs))}
             <Box width={(d.widths[i] ?? 0) + 1} flexShrink={0}>
-              {drawLines($, e, c, tags, infos, bold, starts[i] ?? col, d.widths[i] ?? 0, columns)}
+              {drawLines($, e, c, tags, infos, bold, starts[i] ?? col, d.widths[i] ?? 0, columns, 1)}
             </Box>
           </Box>
         ))}
-        <Text dimColor>{'│'}</Text>
+        {bar('│', tall(cs))}
       </Box>
     )
+    // Rows of wrapped cells are told apart by a rule between them, as Claude Code draws them.
+    const isWrapped = [d.header, ...d.rows].some(cs => tall(cs) > 1)
     return (
       <Box flexDirection="column">
         {line('┌', '┬', '┐')}
         {tr(d.header, true)}
         {line('├', '┼', '┤')}
-        {d.rows.map(r => tr(r, false))}
+        {d.rows.flatMap((r, i) => (isWrapped && i > 0 ? [line('├', '┼', '┤'), tr(r, false)] : [tr(r, false)]))}
         {line('└', '┴', '┘')}
       </Box>
     )
   }
-  if (d.kind === 'stack') return <Box flexDirection="column">{d.parts.map(p => drawBlock($, e, p, tags, infos, col, width, columns))}</Box>
+  if (d.kind === 'stack') {
+    // Claude Code leaves a line free under a heading.
+    return (
+      <Box flexDirection="column">
+        {d.parts.map((p, i) => (
+          <Box flexDirection="column" marginTop={d.parts[i - 1]?.kind === 'heading' ? 1 : 0}>
+            {drawBlock($, e, p, tags, infos, col, width, columns)}
+          </Box>
+        ))}
+      </Box>
+    )
+  }
   if (d.kind !== 'list') return drawLines($, e, d.words, tags, infos, d.kind === 'heading', col, width, columns)
   return (
     <Box flexDirection="column">
@@ -393,6 +413,22 @@ function drawReply($: EngineInterface, e: Reply, text: string, tags: Ref[], info
   return { node, hovered }
 }
 
+// The question dialog takes 12 rows above it, each text counted in rows of 40
+// cells (39 cells are one row, 40 are two).
+const QUESTION_ROWS = 12
+const QUESTION_ROW = 40
+// A reference's row is never longer than this.
+const QUESTION_MAX = 119
+
+/**
+ * The cells each of `count` references may take above a question, when each
+ * has a row to itself; none when there are too many for that.
+ */
+export function questionCap(count: number): number | undefined {
+  const rows = Math.floor(QUESTION_ROWS / count)
+  return rows < 1 ? undefined : Math.min(QUESTION_MAX, rows * QUESTION_ROW - 1)
+}
+
 // Every rewrite here changes only what is drawn: the stored message, what the
 // model read and /copy keep the plain `#1234`. Links go to /issues/<n>, which
 // GitHub redirects to /pull/<n> when the number is a PR.
@@ -468,7 +504,7 @@ export const register: Register = (on, options) => {
       const drawn = await next({ ...e, props: { ...e.props, text: p.text } })
       return withBadges($, e, drawn, badged(p.shown), p.infos)
     }
-    const { text, tags } = tagLinks(p.text)
+    const { text, tags } = tagLinks(p.text, repo)
     const { node, hovered } = drawReply($, e, text, tags, p.infos, open)
     return withBadges($, e, node, badged(p.shown, hovered), p.infos)
   })
@@ -490,8 +526,9 @@ export const register: Register = (on, options) => {
     return withBadges($, e, drawn, badged(p.shown), p.infos)
   })
 
-  // Question dialog: its text is drawn plain, so the links go in a row above
-  // it, coloured by state; no hover there (the dialog refuses one).
+  // Question dialog: its text is drawn plain, and the dialog refuses anything
+  // that shows on hover, so what a card would say stands above the question:
+  // a row for each reference, coloured by state, with its title.
   on('ui.render', { component: 'AskUserQuestion' }, async ($, e, next) => {
     const refs = findRefs(questionText(e.props.questions), repo).slice(0, MAX_REFS)
     if (refs.length === 0) return next(e)
@@ -499,23 +536,43 @@ export const register: Register = (on, options) => {
     const infos = await known($, enhancer, isEnhanced, refs)
     const { Box, Text, Link } = $.ui.resolve(e)
     const dialog = await next(e)
+    const link = (r: Ref, text: string, info: Info | null | undefined) => (
+      <Link href={r.url}>
+        <Text bold color={info ? COLOR[info.state] : 'suggestion'}>
+          {text}
+        </Text>
+      </Link>
+    )
+    const cap = questionCap(refs.length)
+    // Each reference's row: its name and state, then as much of its title as its share of the rows holds.
+    const rows = refs.map(r => {
+      const info = infos.get(r.key)
+      const head = info ? badgeText(r.label, info) : r.label
+      const room = (cap ?? 0) - cells(head) - 2
+      return { r, info, head, title: info && room >= 8 ? `  ${cutCells(info.title, room)}` : '' }
+    })
+    const taken = rows.reduce((n, x) => n + Math.floor(cells(x.head + x.title) / QUESTION_ROW) + 1, 0)
 
+    // Too many for a row each, a name too long for one, or no title known: one row of links.
+    if (cap === undefined || taken > QUESTION_ROWS || !rows.some(x => x.title)) {
+      return (
+        <Box flexDirection="column">
+          <Text>
+            <Text dimColor>Refs: </Text>
+            {rows.flatMap(({ r, info, head }, i) => [...(i > 0 ? [<Text dimColor> · </Text>] : []), link(r, head, info)])}
+          </Text>
+          {dialog}
+        </Box>
+      )
+    }
     return (
       <Box flexDirection="column">
-        <Text>
-          <Text dimColor>Refs: </Text>
-          {refs.flatMap((r, i) => {
-            const info = infos.get(r.key)
-            return [
-              ...(i > 0 ? [<Text dimColor> · </Text>] : []),
-              <Link href={r.url}>
-                <Text bold color={info ? COLOR[info.state] : 'suggestion'}>
-                  {info ? badgeText(r.label, info) : r.label}
-                </Text>
-              </Link>,
-            ]
-          })}
-        </Text>
+        {rows.map(({ r, info, head, title }) => (
+          <Text>
+            {link(r, head, info)}
+            {title ? <Text dimColor>{title}</Text> : null}
+          </Text>
+        ))}
         {dialog}
       </Box>
     )

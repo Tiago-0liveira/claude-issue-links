@@ -25,23 +25,51 @@ const toRef = (label: string, repo: string | undefined, n: string, defaultRepo: 
   return { label, url: `https://github.com/${r}/issues/${Number(n)}`, key: `${r}#${Number(n)}` }
 }
 
+// A link Claude wrote straight to a GitHub issue or PR, `[#12](https://github.com/o/r/issues/12)`
+// or `…/pull/12`: a reference as well. One whose label holds markdown of its
+// own, or whose address goes further (a comment, the files tab), stays a link.
+const WRITTEN = /^\[([^\]\n*`]+)\]\((https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d{1,6}))\)$/
+
+/** The reference a kept part of markdown is, when it is such a link; `label` is the reference's own name. */
+function written(part: string, defaultRepo: string): { ref: Ref; text: string } | undefined {
+  const m = WRITTEN.exec(part)
+  if (!m) return undefined
+  const [, text = '', url = '', repo = '', n = ''] = m
+  return { text, ref: { label: repo === defaultRepo ? `#${Number(n)}` : `${repo}#${Number(n)}`, url, key: `${repo}#${Number(n)}` } }
+}
+
 /**
  * Markdown with every reference outside code, links and URLs made a bold
- * link, `suffix(ref)` written after it (a state emoji, or nothing).
+ * link, `suffix(ref)` written after it (a state emoji, or nothing). A link
+ * already written to a GitHub issue or PR is made one the same way, keeping
+ * its text and address.
  */
 export function linkify(text: string, defaultRepo = DEFAULT_REPO, suffix: (ref: Ref) => string = () => ''): string {
-  return text
-    .split(KEEP)
-    .map((part, i) =>
-      i % 2 === 1
-        ? part
-        : part.replace(REF, (label, repo: string | undefined, n: string) => {
-            if (!repo && !defaultRepo) return label
-            const ref = toRef(label, repo, n, defaultRepo)
-            return `**[${label}](${ref.url})**${suffix(ref)}`
-          }),
-    )
-    .join('')
+  const parts = text.split(KEEP)
+  const out: string[] = []
+  parts.forEach((part, i) => {
+    if (i % 2 === 0) {
+      out.push(
+        part.replace(REF, (label, repo: string | undefined, n: string) => {
+          if (!repo && !defaultRepo) return label
+          const ref = toRef(label, repo, n, defaultRepo)
+          return `**[${label}](${ref.url})**${suffix(ref)}`
+        }),
+      )
+      return
+    }
+    const w = written(part, defaultRepo)
+    if (!w) return void out.push(part)
+    // Bold of its own (`**[#12](…)**`) is dropped: the link is made bold here.
+    const before = out.at(-1) ?? ''
+    const after = parts[i + 1] ?? ''
+    if (before.endsWith('**') && after.startsWith('**')) {
+      out[out.length - 1] = before.slice(0, -2)
+      parts[i + 1] = after.slice(2)
+    }
+    out.push(`**[${w.text}](${w.ref.url})**${suffix(w.ref)}`)
+  })
+  return out.join('')
 }
 
 // A ref with no repo (bare, and none known) is no ref.
@@ -51,7 +79,11 @@ const unique = (refs: Ref[]) => [...new Map(refs.filter(r => !r.key.startsWith('
 export function refsInMarkdown(text: string, defaultRepo = DEFAULT_REPO): Ref[] {
   const refs: Ref[] = []
   text.split(KEEP).forEach((part, i) => {
-    if (i % 2 === 1) return
+    if (i % 2 === 1) {
+      const w = written(part, defaultRepo)
+      if (w) refs.push(w.ref)
+      return
+    }
     for (const [label, repo, n = ''] of part.matchAll(REF)) refs.push(toRef(label, repo, n, defaultRepo))
   })
   return unique(refs)
@@ -98,17 +130,24 @@ export function questionText(questions: unknown[]): string {
   return out.join('\n')
 }
 
-// A link `linkify` made: `**[label](https://github.com/owner/repo/issues/n)**`.
-const LINKED = /\*\*\[([^\]\n]+)\]\((https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\)\*\*/g
+// A link `linkify` made: `**[label](https://github.com/owner/repo/issues/n)**`
+// (`/pull/n` when Claude wrote it so).
+const LINKED = /\*\*\[([^\]\n]+)\]\((https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:issues|pull)\/(\d+))\)\*\*/g
+
+// What a reference is written as: `#12` or `owner/repo#12`.
+const NAMED = /^(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+$/
 
 /**
  * Linked markdown with each link's address made unique to its sighting
  * (`#il-<n>` after it, a fragment GitHub ignores), and the ref each `n` is.
+ * A link whose text is not the reference's name ("the tracking issue") is
+ * named for its card as `home` would write it.
  */
-export function tagLinks(text: string): { text: string; tags: Ref[] } {
+export function tagLinks(text: string, home = ''): { text: string; tags: Ref[] } {
   const tags: Ref[] = []
   const out = text.replace(LINKED, (_, label: string, url: string, repo: string, n: string) => {
-    tags.push({ label, url, key: `${repo}#${n}` })
+    const name = NAMED.test(label) ? label : repo === home ? `#${Number(n)}` : `${repo}#${Number(n)}`
+    tags.push({ label: name, url, key: `${repo}#${Number(n)}` })
     return `**[${label}](${url}#il-${tags.length - 1})**`
   })
   return { text: out, tags }

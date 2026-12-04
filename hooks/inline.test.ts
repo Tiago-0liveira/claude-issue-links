@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { drawable, lineUp, piecesOf, words, wordsOf } from './inline'
+import { drawable, fitWidths, lineUp, piecesOf, words, wordsOf } from './inline'
 import { linkify, tagLinks } from './linkify'
 
 const REF = '[#42](https://github.com/o/r/issues/42#il-0)'
@@ -71,4 +71,34 @@ test('lineUp wraps words at the width and says where each starts', () => {
     [['aa', 0], ['bbb', 3]],
     [['cccc', 0], ['dd', 5]],
   ])
+})
+
+test('fitWidths keeps short columns and shares the rest among the long ones, none under its longest word', () => {
+  expect(fitWidths([5, 20, 9], [5, 6, 4], 40)).toEqual([5, 20, 9])
+  expect(fitWidths([5, 73, 24, 100], [5, 12, 8, 9], 168)).toEqual([5, 70, 24, 69])
+  expect(fitWidths([5, 60, 60], [5, 30, 8], 50)).toEqual([5, 30, 15])
+  expect(fitWidths([30, 30], [20, 20], 39)).toBeUndefined()
+})
+
+test('a table too wide for the window is drawn with its cells wrapped', () => {
+  const long = 'Posting a worker shift moves the user to another team and nobody is told about it'
+  const t = drawable(['| # | What | Size |', '|---|---|---|', `| #850 | ${long} | P1 · S |`, '| #9 | short | P3 |'], 50)
+  expect(t?.kind === 'table' && t.widths).toEqual([4, 30, 6])
+  const cell = t?.kind === 'table' ? (t.rows[0]?.[1] ?? []) : []
+  const lines = lineUp(cell, 30)
+  expect(lines.length).toBe(3)
+  expect(lines.every(l => l.reduce((n, p) => Math.max(n, p.col + p.word.reduce((m, x) => m + x.text.length, 0)), 0) <= 30)).toBe(true)
+})
+
+test('a heading or paragraph with a list, quote or table right under it is drawn as one stack', () => {
+  const kinds = (lines: string[]) => {
+    const d = drawable(lines)
+    return d?.kind === 'stack' ? d.parts.map(p => p.kind) : d?.kind
+  }
+  expect(kinds(['### Questions', '1. #171: what blocks it?', '2. #32'])).toEqual(['heading', 'list'])
+  expect(kinds(['## Plan', 'For #1:', '- a', '- b'])).toEqual(['heading', 'para', 'list'])
+  expect(kinds(['Draft comment:', '> T4 is merged: #1992', '> and #2052'])).toEqual(['para', 'quote'])
+  expect(kinds(['The rows:', '| a | b |', '|---|---|', '| #1 | x |'])).toEqual(['para', 'table'])
+  expect(kinds(['## Title', '```', 'code', '```'])).toBeUndefined()
+  expect(kinds(['Text', '> quote', 'back to text'])).toBeUndefined()
 })
